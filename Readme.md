@@ -25,7 +25,17 @@ Only search for and download content you have the legal right to access.
 
 ## Install
 
-### Quick install (prebuilt native binary)
+### Via npm (`npx` or global install)
+
+```sh
+npm install -g node-pirate
+# or run directly
+npx node-pirate search ubuntu
+```
+
+The npm package has zero dependencies and automatically downloads, SHA-256 verifies against `SHA256SUMS.txt`, and caches the matching prebuilt native Blood binary from GitHub Releases on first run.
+
+### Quick install (standalone shell script, no Node required)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nearbycoder/node-pirate/master/install.sh | sh

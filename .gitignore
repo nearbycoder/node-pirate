@@ -1,5 +1,6 @@
 .blood/
 dist/
+node_modules/
 node-pirate
 *.o
 *.a

@@ -1,6 +1,6 @@
 Package {
     name: "node_pirate"
-    version: "2.0.0"
+    version: "2.0.1"
     entry: "node_pirate.main"
     // No C symbols of our own; enables wiring pkg/terminal and std.os layers for the TUI host.
     ffi: Ffi {}

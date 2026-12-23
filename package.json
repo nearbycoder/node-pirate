@@ -1,0 +1,33 @@
+{
+  "name": "node-pirate",
+  "version": "2.0.1",
+  "description": "A resilient native Blood CLI & TUI client for discovering legal torrent metadata across API Bay and Pirate Bay proxies",
+  "type": "module",
+  "bin": {
+    "node-pirate": "dist/node-pirate.js"
+  },
+  "files": [
+    "dist/node-pirate.js",
+    "Readme.md"
+  ],
+  "scripts": {
+    "build": "node npm/build.mjs",
+    "test": "node --test npm/launcher.test.mjs",
+    "check": "node npm/build.mjs && node --test npm/launcher.test.mjs",
+    "prepack": "node npm/build.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "packageManager": "npm@11.19.1",
+  "author": "nearbycoder",
+  "homepage": "https://github.com/nearbycoder/node-pirate",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nearbycoder/node-pirate.git"
+  },
+  "license": "(ISC OR GPL-3.0-only)",
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}
