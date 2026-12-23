@@ -1,6 +1,6 @@
 {
   "name": "node-pirate",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "A resilient native Blood CLI & TUI client for discovering legal torrent metadata across API Bay and Pirate Bay proxies",
   "type": "module",
   "bin": {

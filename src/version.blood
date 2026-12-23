@@ -1,4 +1,4 @@
 namespace node_pirate;
 
-pub const VERSION: str = "2.0.1"
-pub const USER_AGENT: str = "node-pirate/2.0.1 (+https://github.com/nearbycoder/node-pirate)"
+pub const VERSION: str = "2.0.2"
+pub const USER_AGENT: str = "node-pirate/2.0.2 (+https://github.com/nearbycoder/node-pirate)"

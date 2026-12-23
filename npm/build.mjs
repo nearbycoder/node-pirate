@@ -18,7 +18,9 @@ if (bloodPkgVersion !== pkg.version || bloodSrcVersion !== pkg.version) {
 }
 
 const template = readFileSync(join(root, "npm/launcher.mjs"), "utf8")
-const built = template.replace("__NODE_PIRATE_VERSION__", pkg.version)
+const built = template
+  .replace("__NODE_PIRATE_VERSION__", pkg.version)
+  .replace("if (isDirectExecution()) {", "if (true) {")
 const outPath = join(root, "dist/node-pirate.js")
 mkdirSync(dirname(outPath), { recursive: true })
 writeFileSync(outPath, built, { mode: 0o755 })

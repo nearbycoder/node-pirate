@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -171,8 +171,17 @@ export async function runLauncher(argv = process.argv.slice(2)) {
   process.exit(result.status ?? 1)
 }
 
-const isDirectRun = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
-if (isDirectRun) {
+function isDirectExecution() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+  }
+}
+
+// __NODE_PIRATE_ENTRYPOINT__
+if (isDirectExecution()) {
   runLauncher().catch((error) => {
     const msg = error instanceof Error ? error.message : String(error)
     process.stderr.write(`node-pirate: ${msg}\n`)

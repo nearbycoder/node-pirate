@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
@@ -74,4 +75,19 @@ test("built launcher forwards args and exit status to native Blood binary when p
   })
   assert.equal(cats.status, 0)
   assert.equal(JSON.parse(cats.stdout).length, 8)
+
+  // Regression test: npm global/npx installs invoke the bin through a symlink
+  const linkDir = mkdtempSync(join(tmpdir(), "np-symlink-"))
+  try {
+    const symlinkPath = join(linkDir, "node-pirate")
+    symlinkSync(builtLauncher, symlinkPath)
+    const viaLink = spawnSync(symlinkPath, ["--version"], {
+      encoding: "utf8",
+      env: { ...process.env, NODE_PIRATE_BIN: nativeBin },
+    })
+    assert.equal(viaLink.status, 0)
+    assert.equal(viaLink.stdout.trim(), pkg.version)
+  } finally {
+    rmSync(linkDir, { recursive: true, force: true })
+  }
 })
