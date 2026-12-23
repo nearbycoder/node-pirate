@@ -23,7 +23,7 @@ jobs:
             target: linux-x86_64
           - os: ubuntu-24.04-arm
             target: linux-arm64
-          - os: macos-14
+          - os: macos-latest
             target: macos-arm64
 
     runs-on: ${{ matrix.os }}
@@ -62,6 +62,7 @@ jobs:
         shell: bash
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist

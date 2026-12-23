@@ -39,6 +39,7 @@ jobs:
       - name: Check, test, and build native Blood binary
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood test
           mkdir -p dist
