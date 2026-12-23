@@ -1,0 +1,170 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TableColumn {
+    Id,
+    Name,
+    Seeders,
+    Leechers,
+    Size,
+    Files,
+    Category,
+    Uploader,
+    Status,
+    Date,
+    Hash,
+}
+
+pub fn all_table_column_names() -> Vec<str> {
+    ["id", "name", "seeders", "leechers", "size", "files", "category", "uploader", "status", "date", "hash"]
+}
+
+pub fn table_column_name(col: TableColumn) -> str {
+    match col {
+        TableColumn.Id => "id",
+        TableColumn.Name => "name",
+        TableColumn.Seeders => "seeders",
+        TableColumn.Leechers => "leechers",
+        TableColumn.Size => "size",
+        TableColumn.Files => "files",
+        TableColumn.Category => "category",
+        TableColumn.Uploader => "uploader",
+        TableColumn.Status => "status",
+        TableColumn.Date => "date",
+        TableColumn.Hash => "hash",
+    }
+}
+
+fn parse_single_column(name: str) -> Option<TableColumn> {
+    if name == "id" { return .Some(TableColumn.Id) }
+    if name == "name" { return .Some(TableColumn.Name) }
+    if name == "seeders" { return .Some(TableColumn.Seeders) }
+    if name == "leechers" { return .Some(TableColumn.Leechers) }
+    if name == "size" { return .Some(TableColumn.Size) }
+    if name == "files" { return .Some(TableColumn.Files) }
+    if name == "category" { return .Some(TableColumn.Category) }
+    if name == "uploader" { return .Some(TableColumn.Uploader) }
+    if name == "status" { return .Some(TableColumn.Status) }
+    if name == "date" { return .Some(TableColumn.Date) }
+    if name == "hash" { return .Some(TableColumn.Hash) }
+    .None
+}
+
+pub fn parse_columns(value: str) -> Vec<TableColumn> fails { AppError } {
+    let parts = value.split(",")
+    let cols: Vec<TableColumn> = []
+    let seen: Set<TableColumn> = Set.new()
+    for part in parts {
+        let lower = ascii_lower(part.trim())
+        let col = match parse_single_column(lower) {
+            .Some(c) => c,
+            .None => fail app_error("Unknown table column. Choose from: ${std.text.join(all_table_column_names(), ", ")}."),
+        }
+        if !seen.insert(col) {
+            fail app_error("Table columns must not contain duplicates.")
+        }
+        cols.push(col)
+    }
+    cols
+}
+
+fn column_cell_value(torrent: TorrentSummary, col: TableColumn) -> str {
+    let raw = match col {
+        TableColumn.Id => torrent.id.clone(),
+        TableColumn.Name => torrent.name.clone(),
+        TableColumn.Seeders => "${torrent.seeders}",
+        TableColumn.Leechers => "${torrent.leechers}",
+        TableColumn.Size => format_bytes(torrent.size),
+        TableColumn.Files => "${torrent.file_count}",
+        TableColumn.Category => category_label(torrent.category),
+        TableColumn.Uploader => torrent.username.clone(),
+        TableColumn.Status => torrent.status.clone(),
+        TableColumn.Date => format_date(torrent.added_ms),
+        TableColumn.Hash => torrent.info_hash.clone(),
+    }
+    sanitize_single_line(raw)
+}
+
+pub fn custom_table(torrents: Vec<TorrentSummary>, columns: Vec<TableColumn>, width: u64, wide: bool = false) -> str {
+    let col_count = columns.len()
+    if col_count == 0u64 {
+        return ""
+    }
+    let rows: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for col in columns {
+        widths.push(table_column_name(col).len())
+    }
+    for torrent in torrents {
+        let row: Vec<str> = []
+        let ci: u64 = 0u64
+        while ci < col_count {
+            let cell = column_cell_value(torrent, columns[ci])
+            let w = display_width(cell)
+            if w > widths[ci] {
+                let _ = try { std.Vec.replace(mut widths, ci, w)? } catch { std.NotFound { .. } => 0u64 }
+            }
+            row.push(move cell)
+            ci = ci + 1u64
+        }
+        rows.push(move row)
+    }
+
+    if !wide {
+        let ci: u64 = 0u64
+        while ci < col_count {
+            let cap: u64 = if columns[ci] == TableColumn.Name { 60u64 } else { 40u64 }
+            if widths[ci] > cap {
+                let _ = try { std.Vec.replace(mut widths, ci, cap)? } catch { std.NotFound { .. } => 0u64 }
+            }
+            ci = ci + 1u64
+        }
+        let sep_total = (col_count - 1u64) * 2u64
+        let budget = if width > sep_total {
+            let b = width - sep_total
+            if b > col_count { b } else { col_count }
+        } else {
+            col_count
+        }
+        loop {
+            let total: u64 = 0u64
+            let largest_idx: u64 = 0u64
+            let largest_val: u64 = 0u64
+            let idx: u64 = 0u64
+            while idx < col_count {
+                total = total + widths[idx]
+                if widths[idx] > largest_val {
+                    largest_val = widths[idx]
+                    largest_idx = idx
+                }
+                idx = idx + 1u64
+            }
+            if total <= budget || largest_val <= 1u64 {
+                break
+            }
+            let _ = try { std.Vec.replace(mut widths, largest_idx, largest_val - 1u64)? } catch { std.NotFound { .. } => 0u64 }
+        }
+    }
+
+    let lines: Vec<str> = []
+    // Header
+    let header_cells: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < col_count {
+        header_cells.push(fit_to_width(table_column_name(columns[ci]), widths[ci]))
+        ci = ci + 1u64
+    }
+    lines.push(std.text.join(header_cells, "  "))
+
+    // Body
+    for row in rows {
+        let formatted: Vec<str> = []
+        let rci: u64 = 0u64
+        while rci < col_count {
+            formatted.push(fit_to_width(row[rci], widths[rci]))
+            rci = rci + 1u64
+        }
+        lines.push(std.text.join(formatted, "  "))
+    }
+    std.text.join(lines, "\n")
+}

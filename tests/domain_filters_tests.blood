@@ -1,0 +1,172 @@
+namespace node_pirate;
+
+fn sample_torrent(
+    id: str = "59191690",
+    name: str = "Ubuntu 24.04 LTS Desktop amd64 ISO",
+    seeders: u64 = 120u64,
+    leechers: u64 = 15u64,
+    size: u64 = 1_073_741_824u64,
+    file_count: u64 = 1u64,
+    username: str = "Publisher",
+    added_ms: i64 = 1_710_028_799_000i64, // 2024-03-09T23:59:59.000Z
+    status: str = "vip",
+    category: u64 = 301u64,
+) -> TorrentSummary {
+    TorrentSummary {
+        id: id.clone(),
+        name: name.clone(),
+        info_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        leechers,
+        seeders,
+        size,
+        file_count,
+        username: username.clone(),
+        added_ms,
+        status: status.clone(),
+        category,
+        imdb_id: .None,
+    }
+}
+
+test "domain category parsing and matching" {
+    assert parse_category(.None)? == [0u64]
+    assert parse_category(.Some("movies"))? == [201u64, 202u64, 207u64, 209u64]
+    assert parse_category(.Some("tv"))? == [205u64, 208u64]
+    assert parse_category(.Some("app"))? == [300u64]
+    assert parse_category(.Some("movies,tv"))? == [201u64, 202u64, 207u64, 209u64, 205u64, 208u64]
+    assert parse_category(.Some("301,302,301"))? == [301u64, 302u64]
+    assert parse_category(.Some("movies,all"))? == [0u64]
+
+    let empty_err = try { let _ = parse_category(.Some("movies,"))?; false } catch { AppError.Message { .. } => true, _ => false }
+    assert empty_err
+    let bad_err = try { let _ = parse_category(.Some("unknown"))?; false } catch { AppError.Message { .. } => true, _ => false }
+    assert bad_err
+
+    assert matches_category(207u64, [200u64])
+    assert matches_category(207u64, [201u64, 207u64])
+    assert !matches_category(301u64, [200u64])
+    assert category_label(207u64) == "Movie"
+    assert category_label(208u64) == "TV"
+    assert category_label(301u64) == "Apps"
+    assert category_label(401u64) == "Games"
+}
+
+test "domain sort orders, directions, byte and date formatting" {
+    assert parse_sort(.None)? == SortOrder.Seeders
+    assert parse_sort(.Some("s"))? == SortOrder.Seeders
+    assert parse_sort(.Some("l"))? == SortOrder.Leechers
+    assert parse_sort(.Some("type"))? == SortOrder.Category
+    assert sort_direction(SortOrder.Seeders, false) == SortDirection.Desc
+    assert sort_direction(SortOrder.Name, false) == SortDirection.Asc
+    assert sort_direction(SortOrder.Name, true) == SortDirection.Desc
+    assert reverse_for_sort_direction(SortOrder.Seeders, SortDirection.Asc)
+    assert !reverse_for_sort_direction(SortOrder.Name, SortDirection.Asc)
+
+    assert parse_top_period(.Some("24h"))? == TopPeriod.Day
+    assert parse_top_period(.Some("7d"))? == TopPeriod.Week
+    assert parse_top_period(.Some("all"))? == TopPeriod.All
+
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1024u64) == "1.0 KB"
+    assert format_bytes(1_073_741_824u64) == "1.0 GB"
+    assert format_date(1_710_028_799_000i64) == "03/09/2024"
+    assert format_iso8601(1_710_028_799_000i64) == "2024-03-09T23:59:59.000Z"
+}
+
+test "torrent reference parsing extracts ID safely without credentials" {
+    assert parse_torrent_reference("59191690")? == "59191690"
+    assert parse_torrent_reference("https://thepiratebay.org/description.php?id=42")? == "42"
+    assert parse_torrent_reference("https://thepiratebay.org/torrent/42/ubuntu-iso")? == "42"
+    assert parse_torrent_reference("https://thepiratebay.org/torrent.php?id=99")? == "99"
+
+    let dup_id_fail = try { let _ = parse_torrent_reference("https://thepiratebay.org/description.php?id=1&id=2")?; false } catch { _ => true }
+    assert dup_id_fail
+    let cred_fail = try { let _ = parse_torrent_reference("https://user:pass@thepiratebay.org/torrent/42/a")?; false } catch { _ => true }
+    assert cred_fail
+    let ftp_fail = try { let _ = parse_torrent_reference("ftp://thepiratebay.org/torrent/42")?; false } catch { _ => true }
+    assert ftp_fail
+}
+
+test "magnet and imdb generation" {
+    let t = sample_torrent()
+    let mag = create_magnet_uri_for(t, .None)?
+    assert is_magnet_uri(mag)
+    assert mag.starts_with("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=Ubuntu%2024.04")
+    assert mag.contains("&tr=udp%3A%2F%2Ftracker.opentrackr.org")
+
+    let no_tr = create_magnet_uri_for(t, .Some([]))?
+    assert !no_tr.contains("&tr=")
+
+    assert create_imdb_url("Ubuntu", .Some("tt0133093")) == "https://www.imdb.com/title/tt0133093/"
+    assert create_imdb_url("Ubuntu LTS", .None) == "https://www.imdb.com/find/?q=Ubuntu%20LTS&s=tt"
+}
+
+test "result filters size parsing, combinations, dates, ages, and offset" {
+    assert parse_size("1.5GB")? == 1_500_000_000u64
+    assert parse_size(" 1 GiB ")? == 1_073_741_824u64
+    assert parse_size("0")? == 0u64
+    for bad in ["-1MB", "1GBjunk", "NaN", "1e9", "1PB", "9007199254740992"] {
+        let failed = try { let _ = parse_size(bad)?; false } catch { _ => true }
+        assert failed
+    }
+
+    let t1 = sample_torrent("1", "Ubuntu AMD64 stable", 10u64, 2u64, 1_073_741_824u64, 1u64, "Publisher", 1_710_028_799_000i64, "vip", 301u64)
+    let t2 = sample_torrent("2", "Ubuntu beta", 0u64, 2u64, 1_073_741_824u64, 1u64, "Publisher", 1_710_028_799_000i64, "member", 301u64)
+    let resp = SearchResponse { endpoint: "https://example.test/", results: [t1, t2], available_results: 2u64 }
+
+    let now_ms: i64 = 1_710_115_199_000i64 // 2024-03-10T23:59:59.000Z
+    let f = parse_filters(FilterOptions {
+        include: ["UBUNTU", "amd64"],
+        exclude: ["beta", "[test]"],
+        min_seeders: .Some("10"),
+        min_size: .Some("1GiB"),
+        max_size: .Some("1GiB"),
+        uploader: .Some("publisher"),
+        trusted: true,
+        after: .Some("2024-03-09"),
+        before: .Some("2024-03-09"),
+    }, now_ms)?
+    let out = filter_response(resp, f, 0u64, 0u64)
+    assert out.results.len() == 1u64
+    assert out.results[0].id == "1"
+    assert out.unfiltered_results == 2u64
+
+    // Age filter
+    let age1d = parse_filters(FilterOptions { max_age: .Some("1d") }, now_ms)?
+    assert filter_response(resp, age1d, 0u64, 0u64).results.len() == 2u64
+    let age23h = parse_filters(FilterOptions { max_age: .Some("23h") }, now_ms)?
+    assert filter_response(resp, age23h, 0u64, 0u64).results.len() == 0u64
+    let half_week = parse_filters(FilterOptions { max_age: .Some("0.5w") }, now_ms)?
+    assert half_week.newer_than_iso == .Some("2024-03-07T11:59:59.000Z")
+
+    // Offset & partial preservation
+    let partial_resp = SearchResponse { endpoint: "https://example.test/", results: [sample_torrent("1", "stable"), sample_torrent("2", "beta")], available_results: 2u64, partial: true, failed_sources: 2u64 }
+    let exc_f = parse_filters(FilterOptions { exclude: ["stable"] }, now_ms)?
+    let filtered = filter_response(partial_resp, exc_f, 1u64, 0u64)
+    assert filtered.results.len() == 1u64
+    assert filtered.results[0].id == "2"
+    assert filtered.partial
+    assert filtered.failed_sources == 2u64
+}
+
+test "columns, csv/tsv export formula protection, and offline saved results" {
+    let cols = parse_columns("id,name,seeders,size")?
+    assert cols.len() == 4u64
+    let dup_fail = try { let _ = parse_columns("id,id")?; false } catch { _ => true }
+    assert dup_fail
+
+    let risky = sample_torrent("7", "=CMD|' /C calc'!A0, \"quoted\"")
+    let csv = delimited_results([risky], ExportFormat.Csv, true, .Some([]))?
+    assert csv.contains("'=CMD")
+    assert csv.contains("\"\"quoted\"\"")
+    assert csv.contains("magnet:?xt=urn:btih:")
+
+    let saved_json = r#"{"endpoint":"https://user:secret@api.example/","partial":true,"failedSources":2,"results":[{"id":"42","name":"Ubuntu ISO","infoHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","seeders":12,"leechers":3,"size":1024,"fileCount":1,"category":301,"username":"pub","status":"vip","addedAt":"2024-03-09T23:59:59.000Z"}]}"#
+    let parsed = parse_saved_results(std.bytes.of_str(saved_json).view_of())?
+    assert parsed.endpoint == "https://api.example/"
+    assert parsed.partial
+    assert parsed.failed_sources == 2u64
+    assert parsed.results.len() == 1u64
+    assert parsed.results[0].info_hash == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}

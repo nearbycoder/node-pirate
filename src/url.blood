@@ -1,0 +1,587 @@
+namespace node_pirate;
+
+pub const MAX_DIAGNOSTIC_LENGTH: u64 = 1_024u64
+
+@derive(std.Eq, std.Show)
+pub struct ParsedUrl {
+    pub scheme: str,
+    pub username: str,
+    pub password: str,
+    pub has_at: bool,
+    pub host: str,
+    pub port: Option<u16>,
+    pub path: str,
+    pub query: str,
+    pub fragment: str,
+}
+
+pub fn ParsedUrl.origin(u: ParsedUrl) -> str {
+    let default_port: Option<u16> = if u.scheme == "http" {
+        .Some(80u16)
+    } else if u.scheme == "https" {
+        .Some(443u16)
+    } else {
+        .None
+    }
+    let show_port = match u.port {
+        .None => false,
+        .Some(p) => match default_port {
+            .Some(dp) => p != dp,
+            .None => true,
+        },
+    }
+    if show_port {
+        let p = u.port ?? 0u16
+        "${u.scheme}://${u.host}:${p}"
+    } else {
+        "${u.scheme}://${u.host}"
+    }
+}
+
+pub fn ParsedUrl.host_port(u: ParsedUrl) -> str {
+    let default_port: Option<u16> = if u.scheme == "http" {
+        .Some(80u16)
+    } else if u.scheme == "https" {
+        .Some(443u16)
+    } else {
+        .None
+    }
+    let show_port = match u.port {
+        .None => false,
+        .Some(p) => match default_port {
+            .Some(dp) => p != dp,
+            .None => true,
+        },
+    }
+    if show_port {
+        let p = u.port ?? 0u16
+        "${u.host}:${p}"
+    } else {
+        u.host.clone()
+    }
+}
+
+pub fn ParsedUrl.to_string_with_creds(u: ParsedUrl, include_creds: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str(u.scheme)
+    out.push_str("://")
+    if include_creds && (u.has_at || !u.username.is_empty() || !u.password.is_empty()) {
+        out.push_str(u.username)
+        if !u.password.is_empty() {
+            out.push_str(":")
+            out.push_str(u.password)
+        }
+        out.push_str("@")
+    }
+    out.push_str(u.host_port())
+    if u.path.is_empty() {
+        out.push_str("/")
+    } else {
+        out.push_str(u.path)
+    }
+    if !u.query.is_empty() {
+        out.push_str("?")
+        out.push_str(u.query)
+    }
+    if !u.fragment.is_empty() {
+        out.push_str("#")
+        out.push_str(u.fragment)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn parse_url(raw: str) -> ParsedUrl fails { AppError } {
+    let s = raw.trim()
+    let scheme_end = try { s.find("://")? } catch { std.NotFound { .. } => fail app_error("Invalid URL.") }
+    if scheme_end == 0u64 {
+        fail app_error("Invalid URL scheme.")
+    }
+    let scheme_view: view str = s[0u64..scheme_end]
+    let scheme = ascii_lower(scheme_view.to_owned())
+    // Validate scheme chars: alpha *( alpha / digit / + / - / . )
+    if !is_ascii_alpha(scheme.byte(0u64)) {
+        fail app_error("Invalid URL scheme.")
+    }
+    let si: u64 = 1u64
+    while si < scheme.len() {
+        let b = scheme.byte(si)
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 43u8 && b != 45u8 && b != 46u8 {
+            fail app_error("Invalid URL scheme.")
+        }
+        si = si + 1u64
+    }
+
+    let rest: view str = s[scheme_end + 3u64..s.len()]
+    // Reject whitespace or control characters in URL
+    let ri: u64 = 0u64
+    while ri < rest.len() {
+        let b = rest.byte(ri)
+        if b <= 32u8 || b == 127u8 {
+            fail app_error("Invalid character in URL.")
+        }
+        ri = ri + 1u64
+    }
+
+    // Split fragment
+    let frag_idx = try { rest.find("#")? } catch { std.NotFound { .. } => rest.len() }
+    let before_frag: view str = rest[0u64..frag_idx]
+    let fragment: str = if frag_idx < rest.len() {
+        let f: view str = rest[frag_idx + 1u64..rest.len()]
+        f.to_owned()
+    } else {
+        ""
+    }
+
+    // Split query
+    let query_idx = try { before_frag.find("?")? } catch { std.NotFound { .. } => before_frag.len() }
+    let before_query: view str = before_frag[0u64..query_idx]
+    let query: str = if query_idx < before_frag.len() {
+        let q: view str = before_frag[query_idx + 1u64..before_frag.len()]
+        q.to_owned()
+    } else {
+        ""
+    }
+
+    // Split authority vs path
+    let path_idx = try { before_query.find("/")? } catch { std.NotFound { .. } => before_query.len() }
+    let authority: view str = before_query[0u64..path_idx]
+    let path: str = if path_idx < before_query.len() {
+        let p: view str = before_query[path_idx..before_query.len()]
+        normalize_path(p.to_owned())
+    } else {
+        "/"
+    }
+
+    if authority.is_empty() {
+        fail app_error("URL missing host.")
+    }
+
+    // Userinfo: last '@' in authority separates userinfo from hostport
+    let last_at: Option<u64> = .None
+    let ai: u64 = 0u64
+    while ai < authority.len() {
+        if authority.byte(ai) == 64u8 {
+            last_at = .Some(ai)
+        }
+        ai = ai + 1u64
+    }
+
+    let username = ""
+    let password = ""
+    let has_at = false
+    let hostport: view str = authority
+    if last_at is .Some(at_idx) {
+        has_at = true
+        let userinfo: view str = authority[0u64..at_idx]
+        hostport = authority[at_idx + 1u64..authority.len()]
+        let colon_opt: Option<u64> = try { .Some(userinfo.find(":")?) } catch { std.NotFound { .. } => .None }
+        match colon_opt {
+            .Some(ci) => {
+                let u_v: view str = userinfo[0u64..ci]
+                let p_v: view str = userinfo[ci + 1u64..userinfo.len()]
+                username = u_v.to_owned()
+                password = p_v.to_owned()
+            }
+            .None => {
+                username = userinfo.to_owned()
+            }
+        }
+    }
+
+    if hostport.is_empty() {
+        fail app_error("URL missing host.")
+    }
+
+    let host = ""
+    let port: Option<u16> = .None
+    if hostport.byte(0u64) == 91u8 {
+        // IPv6 literal [::1] or [::1]:8080
+        let close_bracket = try { hostport.find("]")? } catch { std.NotFound { .. } => fail app_error("Invalid IPv6 host.") }
+        let h_v: view str = hostport[0u64..close_bracket + 1u64]
+        host = ascii_lower(h_v.to_owned())
+        if close_bracket + 1u64 < hostport.len() {
+            if hostport.byte(close_bracket + 1u64) != 58u8 {
+                fail app_error("Invalid port separator after IPv6 host.")
+            }
+            let p_str: view str = hostport[close_bracket + 2u64..hostport.len()]
+            port = .Some(parse_port(p_str.to_owned())?)
+        }
+    } else {
+        let colon_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { std.NotFound { .. } => .None }
+        match colon_opt {
+            .Some(ci) => {
+                let h_v: view str = hostport[0u64..ci]
+                let p_str: view str = hostport[ci + 1u64..hostport.len()]
+                host = ascii_lower(h_v.to_owned())
+                if !p_str.is_empty() {
+                    port = .Some(parse_port(p_str.to_owned())?)
+                }
+            }
+            .None => {
+                host = ascii_lower(hostport.to_owned())
+            }
+        }
+    }
+
+    if host.is_empty() {
+        fail app_error("URL missing host.")
+    }
+
+    ParsedUrl {
+        scheme,
+        username,
+        password,
+        has_at,
+        host,
+        port,
+        path,
+        query,
+        fragment,
+    }
+}
+
+fn parse_port(s: str) -> u16 fails { AppError } {
+    if !is_all_ascii_digits(s) || s.len() > 5u64 {
+        fail app_error("Invalid URL port.")
+    }
+    let n = try { std.num.parse_u64(s)? } catch { _ => fail app_error("Invalid URL port.") }
+    if n > 65535u64 {
+        fail app_error("URL port out of range.")
+    }
+    n.to_u16()
+}
+
+fn normalize_path(path: str) -> str {
+    if path.is_empty() {
+        return "/"
+    }
+    let trailing_slash = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == ".."
+    let parts = path.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let _ = try { stack.pop()? } catch { std.NotFound { .. } => "" }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 2u64)
+    for seg in stack {
+        out.push_byte(47u8)
+        out.push_str(seg)
+    }
+    if trailing_slash {
+        out.push_byte(47u8)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "/" }
+}
+
+pub fn resolve_url(base: ParsedUrl, reference: str) -> ParsedUrl fails { AppError } {
+    let ref_trimmed = reference.trim()
+    if ref_trimmed.is_empty() {
+        return base.clone()
+    }
+    // Absolute URL with scheme?
+    let has_scheme = false
+    let colon_opt: Option<u64> = try { .Some(ref_trimmed.find(":")?) } catch { std.NotFound { .. } => .None }
+    if colon_opt is .Some(ci) && ci > 0u64 {
+        let valid = is_ascii_alpha(ref_trimmed.byte(0u64))
+        let k: u64 = 1u64
+        while valid && k < ci {
+            let b = ref_trimmed.byte(k)
+            if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 43u8 && b != 45u8 && b != 46u8 {
+                valid = false
+            }
+            k = k + 1u64
+        }
+        if valid {
+            has_scheme = true
+        }
+    }
+    if has_scheme {
+        return parse_url(ref_trimmed)?
+    }
+    if ref_trimmed.starts_with("//") {
+        return parse_url("${base.scheme}:${ref_trimmed}")?
+    }
+    // Relative reference: split fragment & query
+    let frag_idx = try { ref_trimmed.find("#")? } catch { std.NotFound { .. } => ref_trimmed.len() }
+    let before_frag: view str = ref_trimmed[0u64..frag_idx]
+    let fragment: str = if frag_idx < ref_trimmed.len() {
+        let f: view str = ref_trimmed[frag_idx + 1u64..ref_trimmed.len()]
+        f.to_owned()
+    } else {
+        ""
+    }
+    let query_idx = try { before_frag.find("?")? } catch { std.NotFound { .. } => before_frag.len() }
+    let ref_path: view str = before_frag[0u64..query_idx]
+    let query: str = if query_idx < before_frag.len() {
+        let q: view str = before_frag[query_idx + 1u64..before_frag.len()]
+        q.to_owned()
+    } else if ref_path.is_empty() {
+        base.query.clone()
+    } else {
+        ""
+    }
+
+    let resolved_path = if ref_path.is_empty() {
+        base.path.clone()
+    } else if ref_path.starts_with("/") {
+        normalize_path(ref_path.to_owned())
+    } else {
+        // Merge with base directory
+        let last_slash: u64 = 0u64
+        let i: u64 = 0u64
+        while i < base.path.len() {
+            if base.path.byte(i) == 47u8 {
+                last_slash = i
+            }
+            i = i + 1u64
+        }
+        let dir: view str = base.path[0u64..last_slash + 1u64]
+        normalize_path("${dir}${ref_path}")
+    }
+
+    ParsedUrl {
+        scheme: base.scheme.clone(),
+        username: "",
+        password: "",
+        has_at: false,
+        host: base.host.clone(),
+        port: base.port,
+        path: resolved_path,
+        query,
+        fragment,
+    }
+}
+
+pub fn query_param_values(query: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if query.is_empty() {
+        return out
+    }
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { std.NotFound { .. } => .None }
+        let k = match eq_opt {
+            .Some(ei) => {
+                let kv: view str = pair[0u64..ei]
+                url_decode_component(kv.to_owned())
+            }
+            .None => url_decode_component(pair.clone()),
+        }
+        if k == name {
+            let v = match eq_opt {
+                .Some(ei) => {
+                    let vv: view str = pair[ei + 1u64..pair.len()]
+                    url_decode_component(vv.to_owned())
+                }
+                .None => "",
+            }
+            out.push(v)
+        }
+    }
+    out
+}
+
+pub fn is_loopback_hostname(value: str) -> bool {
+    let h = ascii_lower(value)
+    while h.ends_with(".") {
+        let trimmed: view str = h[0u64..h.len() - 1u64]
+        h = trimmed.to_owned()
+    }
+    if h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || h == "::1" {
+        return true
+    }
+    // Check 127.a.b.c
+    let parts = h.split(".")
+    if parts.len() != 4u64 || parts[0] != "127" {
+        return false
+    }
+    let idx: u64 = 1u64
+    while idx < 4u64 {
+        let part = parts[idx]
+        if part.is_empty() || part.len() > 3u64 || !is_all_ascii_digits(part) {
+            return false
+        }
+        let n = try { std.num.parse_u64(part)? } catch { _ => 256u64 }
+        if n > 255u64 {
+            return false
+        }
+        idx = idx + 1u64
+    }
+    true
+}
+
+pub fn normalize_endpoint(value: str) -> str fails { AppError } {
+    let parsed = try { parse_url(value)? } catch {
+        _ => fail app_error("Invalid endpoint URL \"${redact_endpoint(value)}\".")
+    }
+    if parsed.scheme != "https" && parsed.scheme != "http" {
+        fail app_error("Endpoint ${redact_endpoint(value)} must use http or https.")
+    }
+    if parsed.scheme == "http" && (!parsed.username.is_empty() || !parsed.password.is_empty() || parsed.has_at) && !is_loopback_hostname(parsed.host) {
+        fail app_error("Endpoint ${redact_endpoint(value)} cannot send credentials over plaintext HTTP.")
+    }
+    let clean_path = if parsed.path.ends_with("/") { parsed.path.clone() } else { "${parsed.path}/" }
+    let normalized = ParsedUrl {
+        scheme: parsed.scheme,
+        username: parsed.username,
+        password: parsed.password,
+        has_at: parsed.has_at,
+        host: parsed.host,
+        port: parsed.port,
+        path: clean_path,
+        query: "",
+        fragment: "",
+    }
+    normalized.to_string_with_creds(true)
+}
+
+pub fn redact_endpoint(value: str) -> str {
+    try {
+        let parsed = parse_url(value)?
+        parsed.to_string_with_creds(false)
+    } catch {
+        _ => safe_diagnostic(value)
+    }
+}
+
+pub fn extract_basic_authorization(parsed: ParsedUrl) -> Option<str> {
+    if parsed.username.is_empty() && parsed.password.is_empty() && !parsed.has_at {
+        return .None
+    }
+    let user = url_decode_component(parsed.username)
+    let pass = url_decode_component(parsed.password)
+    let encoded = base64_encode_str("${user}:${pass}")
+    .Some("Basic ${encoded}")
+}
+
+pub fn endpoint_host_display(endpoint: str) -> str {
+    try {
+        let parsed = parse_url(endpoint)?
+        parsed.host_port()
+    } catch {
+        _ => redact_endpoint(endpoint)
+    }
+}
+
+pub fn safe_diagnostic(value: str) -> str {
+    let scan_limit = MAX_DIAGNOSTIC_LENGTH * 4u64
+    let truncated = value.len() > scan_limit
+    let bounded: str = if truncated {
+        let end = value.floor_char_boundary(scan_limit)
+        let slice: view str = value[0u64..end]
+        slice.to_owned()
+    } else {
+        value.clone()
+    }
+    let redacted = redact_basic_auth_in_text(redact_url_credentials_in_text(bounded, truncated))
+    let sanitized = sanitize_single_line(redacted)
+    truncate_chars(sanitized, MAX_DIAGNOSTIC_LENGTH)
+}
+
+fn redact_url_credentials_in_text(value: str, truncated: bool) -> str {
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let is_http = starts_with_ci_at(value, i, "http://")
+        let is_https = starts_with_ci_at(value, i, "https://")
+        if is_http || is_https {
+            let prefix_len: u64 = if is_https { 8u64 } else { 7u64 }
+            let prefix: view str = value[i..i + prefix_len]
+            out.push_str(prefix)
+            let auth_start = i + prefix_len
+            let j = auth_start
+            let last_at: Option<u64> = .None
+            while j < n {
+                let b = value.byte(j)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8 || b == 63u8 || b == 35u8 {
+                    break
+                }
+                if b == 64u8 {
+                    last_at = .Some(j)
+                }
+                j = j + 1u64
+            }
+            match last_at {
+                .Some(at_pos) => {
+                    let after: view str = value[at_pos + 1u64..j]
+                    out.push_str(after)
+                }
+                .None => {
+                    if truncated && j == n {
+                        // Incomplete authority at truncation boundary could hide userinfo before '@'
+                        out.push_str("[redacted]")
+                    } else {
+                        let auth: view str = value[auth_start..j]
+                        out.push_str(auth)
+                    }
+                }
+            }
+            i = j
+        } else {
+            out.push_byte(value.byte(i))
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn redact_basic_auth_in_text(value: str) -> str {
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let word_boundary = i == 0u64 || (!is_ascii_alpha(value.byte(i - 1u64)) && !is_ascii_digit(value.byte(i - 1u64)) && value.byte(i - 1u64) != 95u8)
+        if word_boundary && starts_with_ci_at(value, i, "Basic") && i + 5u64 < n && is_ascii_space(value.byte(i + 5u64)) {
+            let j = i + 5u64
+            while j < n && is_ascii_space(value.byte(j)) {
+                j = j + 1u64
+            }
+            let tok_start = j
+            while j < n && is_base64_char(value.byte(j)) {
+                j = j + 1u64
+            }
+            if j > tok_start {
+                out.push_str("Basic [redacted]")
+                i = j
+                continue
+            }
+        }
+        out.push_byte(value.byte(i))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn is_base64_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+fn starts_with_ci_at(haystack: str, offset: u64, needle: str) -> bool {
+    if offset + needle.len() > haystack.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < needle.len() {
+        let a = haystack.byte(offset + k)
+        let b = needle.byte(k)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}

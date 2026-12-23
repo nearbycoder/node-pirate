@@ -1,0 +1,276 @@
+namespace node_pirate;
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 8_000u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConfigSource {
+    Cli,
+    Environment,
+    Config,
+    Default,
+}
+
+pub fn config_source_name(src: ConfigSource) -> str {
+    match src {
+        ConfigSource.Cli => "cli",
+        ConfigSource.Environment => "environment",
+        ConfigSource.Config => "config",
+        ConfigSource.Default => "default",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedConfig {
+    pub endpoints: Vec<str>,
+    pub request_timeout_ms: u64,
+    pub config_path: str,
+    pub endpoint_source: ConfigSource,
+    pub timeout_source: ConfigSource,
+}
+
+pub struct FileConfig {
+    pub api_endpoints: Option<Vec<str>> = .None,
+    pub request_timeout_ms: Option<u64> = .None,
+}
+
+pub fn default_endpoints() -> Vec<str> {
+    ["https://apibay.org/"]
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    let config_home = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.trim().is_empty() => v,
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? "."
+            std.path.join(home, ".config")
+        }
+    }
+    std.path.join(std.path.join(config_home, "node-pirate"), "config.json")
+}
+
+pub fn split_endpoints(raw: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw is .Some(text) {
+        for part in text.split(",") {
+            let t = part.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+fn parse_positive_safe_int(value: str) -> Option<u64> {
+    if !is_all_ascii_digits(value) {
+        return .None
+    }
+    let parsed = try { std.num.parse_u64(value)? } catch { _ => return .None }
+    if parsed == 0u64 || parsed > MAX_SAFE_INTEGER {
+        return .None
+    }
+    .Some(parsed)
+}
+
+pub fn parse_config_json(path: str, text: str) -> FileConfig fails { AppError } {
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail app_error("Could not read config ${path}: invalid JSON")
+    }
+    if kind != std.json.Kind.Object {
+        fail app_error("Could not read config ${path}: root value must be an object")
+    }
+
+    let api_endpoints: Option<Vec<str>> = .None
+    let request_timeout_ms: Option<u64> = .None
+
+    let iter = cur
+    loop {
+        let field_opt = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail app_error("Could not read config ${path}: invalid JSON")
+        }
+        let field = match field_opt {
+            .None => break,
+            .Some(f) => f,
+        }
+        let key = try { std.text.from_utf8_slice(field.key_raw)? } catch {
+            std.Malformed { .. } => fail app_error("Could not read config ${path}: invalid JSON key")
+        }
+        if key == "apiEndpoints" {
+            let vk = try { field.value.kind()? } catch {
+                std.json.Bad { .. } => fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+            }
+            if vk != std.json.Kind.Array {
+                fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+            }
+            let eps: Vec<str> = []
+            let arr = field.value
+            loop {
+                let elem_opt = try { arr.next_elem()? } catch {
+                    std.json.Bad { .. } => fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+                }
+                let elem = match elem_opt {
+                    .None => break,
+                    .Some(e) => e,
+                }
+                let ek = try { elem.kind()? } catch {
+                    std.json.Bad { .. } => fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+                }
+                if ek != std.json.Kind.Str {
+                    fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+                }
+                let s = try { elem.as_str()? } catch {
+                    std.json.Bad { .. } => fail app_error("Could not read config ${path}: apiEndpoints must be an array of URL strings")
+                }
+                eps.push(s)
+            }
+            api_endpoints = .Some(move eps)
+        } else if key == "requestTimeoutMs" {
+            let vk = try { field.value.kind()? } catch {
+                std.json.Bad { .. } => fail app_error("Could not read config ${path}: requestTimeoutMs must be a positive integer")
+            }
+            if vk != std.json.Kind.Number {
+                fail app_error("Could not read config ${path}: requestTimeoutMs must be a positive integer")
+            }
+            let raw_num = try {
+                let b = field.value.raw()?
+                std.text.from_utf8_slice(b)?
+            } catch {
+                _ => fail app_error("Could not read config ${path}: requestTimeoutMs must be a positive integer")
+            }
+            let n = match parse_positive_safe_int(raw_num.trim()) {
+                .Some(v) => v,
+                .None => fail app_error("Could not read config ${path}: requestTimeoutMs must be a positive integer"),
+            }
+            request_timeout_ms = .Some(n)
+        }
+    }
+
+    FileConfig { api_endpoints, request_timeout_ms }
+}
+
+fn read_config_file(path: str) -> FileConfig needs { std.sys.Fs } fails { AppError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return FileConfig {}
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail app_error("Could not read config ${path}: I/O error")
+        std.Malformed { .. } => fail app_error("Could not read config ${path}: invalid UTF-8")
+    }
+    parse_config_json(path, text)?
+}
+
+pub fn load_config(
+    cli_endpoints: Vec<str> = [],
+    config_path_opt: Option<str> = .None,
+) -> ResolvedConfig needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let config_path = match config_path_opt {
+        .Some(p) => p.clone(),
+        .None => match std.sys.Env.var("NODE_PIRATE_CONFIG") {
+            .Some(v) if !v.trim().is_empty() => v,
+            _ => default_config_path(),
+        },
+    }
+    let file_cfg = read_config_file(config_path)?
+    let env_endpoints = split_endpoints(std.sys.Env.var("NODE_PIRATE_ENDPOINTS"))
+
+    let endpoint_source = if !cli_endpoints.is_empty() {
+        ConfigSource.Cli
+    } else if !env_endpoints.is_empty() {
+        ConfigSource.Environment
+    } else if file_cfg.api_endpoints is .Some(eps) && !eps.is_empty() {
+        ConfigSource.Config
+    } else {
+        ConfigSource.Default
+    }
+
+    let candidates = match endpoint_source {
+        ConfigSource.Cli => cli_endpoints.clone(),
+        ConfigSource.Environment => move env_endpoints,
+        ConfigSource.Config => match file_cfg.api_endpoints {
+            .Some(eps) => eps,
+            .None => default_endpoints(),
+        },
+        ConfigSource.Default => default_endpoints(),
+    }
+
+    let seen: Set<str> = Set.new()
+    let normalized_eps: Vec<str> = []
+    for c in candidates {
+        let norm = normalize_endpoint(c)?
+        if seen.insert(norm.clone()) {
+            normalized_eps.push(norm)
+        }
+    }
+
+    let env_timeout_raw = std.sys.Env.var("NODE_PIRATE_TIMEOUT_MS")
+    let timeout_from_env: Option<u64> = match env_timeout_raw {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                match parse_positive_safe_int(trimmed) {
+                    .Some(v) => .Some(v),
+                    .None => fail app_error("NODE_PIRATE_TIMEOUT_MS must be a positive integer."),
+                }
+            }
+        }
+        .None => .None,
+    }
+
+    let timeout_source = if timeout_from_env.is_some() {
+        ConfigSource.Environment
+    } else if file_cfg.request_timeout_ms.is_some() {
+        ConfigSource.Config
+    } else {
+        ConfigSource.Default
+    }
+    let timeout_ms = match timeout_from_env {
+        .Some(v) => v,
+        .None => file_cfg.request_timeout_ms ?? DEFAULT_TIMEOUT_MS,
+    }
+
+    ResolvedConfig {
+        endpoints: move normalized_eps,
+        request_timeout_ms: timeout_ms,
+        config_path,
+        endpoint_source,
+        timeout_source,
+    }
+}
+
+pub fn initialize_config(config_path_opt: Option<str> = .None) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let path = match config_path_opt {
+        .Some(p) => p.clone(),
+        .None => match std.sys.Env.var("NODE_PIRATE_CONFIG") {
+            .Some(v) if !v.trim().is_empty() => v,
+            _ => default_config_path(),
+        },
+    }
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { .. } => fail app_error("Could not create config directory ${dir}.")
+        }
+    }
+    let content = "{\n  \"apiEndpoints\": [\n    \"https://apibay.org/\"\n  ],\n  \"requestTimeoutMs\": 8000\n}\n"
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.Exists {
+                fail app_error("Config already exists at ${path}; it was not overwritten.")
+            }
+            fail app_error("Could not create config at ${path}.")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(content)
+    try { std.sys.Fs.write_all(fd, bytes.view_of())? } catch {
+        std.sys.IoError { .. } => fail app_error("Could not write starter config to ${path}.")
+    }
+    path
+}

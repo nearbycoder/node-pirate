@@ -1,0 +1,70 @@
+namespace node_pirate;
+
+test "config precedence and init non-overwrite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("np-cfg-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let cfg_path = std.path.join(dir.path(), "sub/config.json")
+
+        let created = initialize_config(.Some(cfg_path.clone()))?
+        assert created == cfg_path
+        assert std.sys.Fs.exists(cfg_path)?
+
+        // Second init must fail without overwriting
+        let second_fail = try { let _ = initialize_config(.Some(cfg_path.clone()))?; false } catch { _ => true }
+        assert second_fail
+
+        // Load from file
+        let loaded = load_config([], .Some(cfg_path.clone()))?
+        assert loaded.endpoint_source == ConfigSource.Config
+        assert loaded.timeout_source == ConfigSource.Config
+        assert loaded.request_timeout_ms == 8_000u64
+        assert loaded.endpoints == ["https://apibay.org/"]
+
+        // CLI overrides config
+        let cli_override = load_config(["https://mirror.example/apibay"], .Some(cfg_path.clone()))?
+        assert cli_override.endpoint_source == ConfigSource.Cli
+        assert cli_override.endpoints == ["https://mirror.example/apibay/"]
+
+        // Malformed config fails cleanly
+        let bad_path = std.path.join(dir.path(), "bad.json")
+        std.sys.write_text(bad_path, r#"{"requestTimeoutMs": -5}"#)?
+        let bad_fail = try { let _ = load_config([], .Some(bad_path))?; false } catch { _ => true }
+        assert bad_fail
+    }
+}
+
+test "shell completion scripts and dynamic candidate engine" {
+    assert resolve_completion_shell(.Some("bash"), .None)? == SupportedShell.Bash
+    assert resolve_completion_shell(.None, .Some("/bin/zsh"))? == SupportedShell.Zsh
+    assert resolve_completion_shell(.None, .Some("/usr/bin/fish"))? == SupportedShell.Fish
+    let bad_shell = try { let _ = resolve_completion_shell(.Some("csh"), .None)?; false } catch { _ => true }
+    assert bad_shell
+
+    assert completion_script(SupportedShell.Bash).contains("node-pirate __complete")
+    assert completion_script(SupportedShell.Zsh).contains("#compdef node-pirate")
+    assert completion_script(SupportedShell.Fish).contains("complete -c node-pirate")
+
+    let top_cands = completion_candidates(["top", ""])
+    assert top_cands.contains("24h")
+    assert top_cands.contains("7d")
+    assert top_cands.contains("all")
+
+    let inline_sort = completion_candidates(["search", "--sort=n"])
+    assert inline_sort == ["--sort=name"]
+
+    // Bash = split
+    let bash_eq = completion_candidates(["search", "--sort", "=", "s"])
+    assert bash_eq == ["seeders", "size"]
+
+    // Comma-separated categories deduplicate already chosen entries
+    let csv_cat = completion_candidates(["search", "--category", "movies,t"])
+    assert csv_cat == ["movies,tv"]
+
+    // Stop suggesting after --
+    assert completion_candidates(["search", "--", "--j"]).is_empty()
+
+    // config init completion
+    let cfg_cands = completion_candidates(["config", "i"])
+    assert cfg_cands == ["init"]
+}

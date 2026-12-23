@@ -1,0 +1,464 @@
+namespace node_pirate;
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn contains_ignore_case(haystack: str, needle: str) -> bool {
+    let h = ascii_lower(haystack)
+    let n = ascii_lower(needle)
+    h.contains(n)
+}
+
+pub fn equals_ignore_case(a: str, b: str) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}
+
+pub fn repeat_str(s: str, count: u64) -> str {
+    if count == 0u64 || s.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_str(s)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let w = display_width(s)
+    if w >= width {
+        return s.clone()
+    }
+    "${repeat_str(" ", width - w)}${s}"
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let w = display_width(s)
+    if w >= width {
+        return s.clone()
+    }
+    "${s}${repeat_str(" ", width - w)}"
+}
+
+pub fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        // Replacement character U+FFFD
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+/// Strips ANSI CSI, OSC, DCS, APC, PM, SOS, and 2-byte ESC sequences.
+pub fn strip_ansi(value: str) -> str {
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = value.byte(i)
+        if b == 0x1Bu8 {
+            if i + 1u64 >= n {
+                i = i + 1u64
+                continue
+            }
+            let next = value.byte(i + 1u64)
+            if next == 91u8 {
+                // CSI: ESC [ ... final byte 0x40..0x7E
+                i = i + 2u64
+                while i < n {
+                    let cb = value.byte(i)
+                    i = i + 1u64
+                    if cb >= 0x40u8 && cb <= 0x7Eu8 {
+                        break
+                    }
+                }
+            } else if next == 93u8 || next == 80u8 || next == 88u8 || next == 94u8 || next == 95u8 {
+                // OSC (]), DCS (P), SOS (X), PM (^), APC (_): terminated by BEL (0x07) or ST (ESC \)
+                i = i + 2u64
+                while i < n {
+                    let cb = value.byte(i)
+                    if cb == 0x07u8 {
+                        i = i + 1u64
+                        break
+                    }
+                    if cb == 0x1Bu8 && i + 1u64 < n && value.byte(i + 1u64) == 92u8 {
+                        i = i + 2u64
+                        break
+                    }
+                    i = i + 1u64
+                }
+            } else if next >= 0x20u8 && next <= 0x2Fu8 {
+                // Intermediate bytes + final byte
+                i = i + 2u64
+                while i < n && value.byte(i) >= 0x20u8 && value.byte(i) <= 0x2Fu8 {
+                    i = i + 1u64
+                }
+                if i < n {
+                    i = i + 1u64
+                }
+            } else {
+                // 2-byte ESC sequence
+                i = i + 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn is_unsafe_control_cp(cp: u32) -> bool {
+    // C0 except \n (0x0A), \r (0x0D), \t (0x09); plus DEL (0x7F) and C1 (0x80..0x9F)
+    (cp <= 0x08u32)
+        || cp == 0x0Bu32
+        || cp == 0x0Cu32
+        || (cp >= 0x0Eu32 && cp <= 0x1Fu32)
+        || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+fn is_bidi_control_cp(cp: u32) -> bool {
+    cp == 0x061Cu32
+        || cp == 0x200Eu32
+        || cp == 0x200Fu32
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+pub fn sanitize_single_line(value: str) -> str {
+    let stripped = strip_ansi(value)
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let last_space = true
+    for cp in stripped.chars() {
+        if cp == 0x0Au32 || cp == 0x0Du32 || cp == 0x09u32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x20u32 {
+            if !last_space {
+                out.push_byte(32u8)
+                last_space = true
+            }
+        } else if is_unsafe_control_cp(cp) || is_bidi_control_cp(cp) {
+            // drop
+        } else {
+            push_utf8_scalar(mut out, cp)
+            last_space = false
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+pub fn sanitize_multiline(value: str) -> str {
+    let stripped = strip_ansi(value)
+    let out = std.bytes.Bytes.with_capacity(stripped.len())
+    let prev_cr = false
+    for cp in stripped.chars() {
+        if cp == 0x0Du32 {
+            out.push_byte(10u8)
+            prev_cr = true
+        } else if cp == 0x0Au32 {
+            if !prev_cr {
+                out.push_byte(10u8)
+            }
+            prev_cr = false
+        } else if cp == 0x2028u32 || cp == 0x2029u32 {
+            out.push_byte(10u8)
+            prev_cr = false
+        } else if cp == 0x09u32 {
+            out.push_str("  ")
+            prev_cr = false
+        } else if is_unsafe_control_cp(cp) || is_bidi_control_cp(cp) {
+            prev_cr = false
+        } else {
+            push_utf8_scalar(mut out, cp)
+            prev_cr = false
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}
+
+pub fn decode_html_entities(value: str) -> str {
+    if !value.contains("&") {
+        return value.clone()
+    }
+    let n = value.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if value.byte(i) != 38u8 {
+            out.push_byte(value.byte(i))
+            i = i + 1u64
+            continue
+        }
+        // Look ahead for ';' within 64 bytes
+        let semi: Option<u64> = .None
+        let j = i + 1u64
+        let limit = if i + 64u64 < n { i + 64u64 } else { n }
+        while j < limit {
+            let b = value.byte(j)
+            if b == 59u8 {
+                semi = .Some(j)
+                break
+            }
+            if b == 38u8 || b == 32u8 || b == 10u8 || b == 13u8 {
+                break
+            }
+            j = j + 1u64
+        }
+        if semi is .Some(end_idx) && end_idx > i + 1u64 {
+            let entity: view str = value[i + 1u64..end_idx]
+            let lower = ascii_lower(entity.to_owned())
+            let decoded: Option<str> = decode_single_entity(lower)
+            if decoded is .Some(rep) {
+                out.push_str(rep)
+                i = end_idx + 1u64
+                continue
+            }
+        }
+        out.push_byte(38u8)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => value.clone() }
+}
+
+fn decode_single_entity(lower: str) -> Option<str> {
+    if lower == "amp" { return .Some("&") }
+    if lower == "apos" { return .Some("'") }
+    if lower == "gt" { return .Some(">") }
+    if lower == "lt" { return .Some("<") }
+    if lower == "quot" { return .Some("\"") }
+    if lower == "nbsp" { return .Some(" ") }
+    if lower.starts_with("#") {
+        let is_hex = lower.starts_with("#x")
+        let start: u64 = if is_hex { 2u64 } else { 1u64 }
+        if start >= lower.len() {
+            return .None
+        }
+        let cp: u64 = 0u64
+        let overflow = false
+        let k = start
+        while k < lower.len() {
+            let b = lower.byte(k)
+            let digit: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if is_hex && b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else {
+                return .None
+            }
+            if !overflow {
+                let base: u64 = if is_hex { 16u64 } else { 10u64 }
+                if cp > 0x10FFFFu64 {
+                    overflow = true
+                } else {
+                    cp = cp * base + digit
+                    if cp > 0x10FFFFu64 {
+                        overflow = true
+                    }
+                }
+            }
+            k = k + 1u64
+        }
+        let out = std.bytes.Bytes.with_capacity(4u64)
+        if overflow || (cp >= 0xD800u64 && cp <= 0xDFFFu64) || cp > 0x10FFFFu64 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_scalar(mut out, cp.to_u32())
+        }
+        let res = try { out.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
+        return .Some(res)
+    }
+    .None
+}
+
+pub fn truncate_chars(value: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    while byte_pos < value.len() {
+        if count >= max_chars {
+            let slice: view str = value[0u64..byte_pos]
+            return slice.to_owned()
+        }
+        let dec = std.text.decode_char(value, byte_pos)
+        byte_pos = byte_pos + dec.len
+        count = count + 1u64
+    }
+    value.clone()
+}
+
+pub fn char_display_width(cp: u32) -> u64 {
+    if cp == 0u32 || is_unsafe_control_cp(cp) || is_bidi_control_cp(cp) {
+        return 0u64
+    }
+    // Combining marks / zero-width joiners / variation selectors
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0xFEFFu32
+    {
+        return 0u64
+    }
+    // East Asian Wide / Fullwidth / common emoji blocks
+    if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2329u32 && cp <= 0x232Au32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32 && cp != 0x303Fu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x3FFFDu32)
+    {
+        return 2u64
+    }
+    1u64
+}
+
+pub fn display_width(value: str) -> u64 {
+    let total: u64 = 0u64
+    for cp in value.chars() {
+        total = total + char_display_width(cp)
+    }
+    total
+}
+
+pub fn fit_to_width(value: str, width: u64) -> str {
+    if width == 0u64 {
+        return ""
+    }
+    let safe = sanitize_single_line(value)
+    let cur = display_width(safe)
+    if cur <= width {
+        return "${safe}${repeat_str(" ", width - cur)}"
+    }
+    if width == 1u64 {
+        return "…"
+    }
+    let content_width = width - 1u64
+    let out = std.bytes.Bytes.with_capacity(safe.len() + 4u64)
+    let used: u64 = 0u64
+    for cp in safe.chars() {
+        let cw = char_display_width(cp)
+        if used + cw > content_width {
+            break
+        }
+        push_utf8_scalar(mut out, cp)
+        used = used + cw
+    }
+    out.push_str("…")
+    let pad = content_width - used
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(32u8)
+        p = p + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => repeat_str(" ", width) }
+}
+
+pub fn url_encode_component(value: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+    out
+}
+
+pub fn url_decode_component(value: str) -> str {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, value)?
+        out
+    } catch {
+        std.Malformed { .. } => value.clone()
+    }
+}
+
+pub fn base64_encode_str(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+}
+
+pub fn collapse_whitespace(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let last_space = true
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if is_ascii_space(b) {
+            if !last_space {
+                out.push_byte(32u8)
+                last_space = true
+            }
+        } else {
+            out.push_byte(b)
+            last_space = false
+        }
+        i = i + 1u64
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    s.trim()
+}

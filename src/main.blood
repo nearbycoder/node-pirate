@@ -1,0 +1,22 @@
+namespace node_pirate;
+
+pub fn main() -> u8 {
+    let http_cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(http_cfg),
+    } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

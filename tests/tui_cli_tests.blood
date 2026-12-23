@@ -1,0 +1,133 @@
+namespace node_pirate;
+
+test "tui headless render, navigation, modals, proxy manager, and untrusted safety" {
+    provide { std.sys.Host } {
+        let state = TuiState.new(
+            ["https://primary.example/", "https://backup.example/"],
+            TuiOptions { initial_view: TuiView.All },
+            false,
+            terminal.Mux.None,
+        )
+        // Startup queued a Top(All) job
+        assert state.pending_jobs.len() == 1u64
+        let req_id = state.active_req_id
+        state.pending_jobs.clear()
+
+        // Feed loaded with an untrusted ANSI/BiDi title to ensure safe rendering
+        let t1 = TorrentSummary {
+            id: "101",
+            name: "Ubuntu 24.04\u{1b}[31m LTS\u{202e} ISO",
+            info_hash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            leechers: 12u64,
+            seeders: 500u64,
+            size: 2_147_483_648u64,
+            file_count: 1u64,
+            username: "canonical",
+            added_ms: 1_710_028_799_000i64,
+            status: "vip",
+            category: 301u64,
+        }
+        let t2 = TorrentSummary {
+            id: "102",
+            name: "Debian 12 Netinst",
+            info_hash: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            leechers: 4u64,
+            seeders: 250u64,
+            size: 629_145_600u64,
+            file_count: 1u64,
+            username: "debian",
+            added_ms: 1_710_028_799_000i64,
+            status: "trusted",
+            category: 301u64,
+        }
+        let resp = SearchResponse {
+            endpoint: "https://primary.example/",
+            results: [t1, t2],
+            available_results: 2u64,
+        }
+        let _ = handle_tui_msg(mut state, TuiMsg.FeedLoaded {
+            req_id,
+            view: TuiView.All,
+            response: move resp,
+            stats: [EndpointStats { endpoint: "https://primary.example/", successes: 1u64, last_latency_ms: .Some(42u64) }, EndpointStats { endpoint: "https://backup.example/" }],
+            preferred_index: 0u64,
+        })
+        assert state.torrents.len() == 2u64
+        assert !state.loading
+
+        let app = tui.TestApp.new<TuiMsg>(100u16, 28u16)
+        let _ = app.draw { mut v => draw_tui(mut state, mut v) }
+        assert app.contains("NODE PIRATE")
+        assert app.contains("Ubuntu 24.04")
+        assert app.contains("Debian 12 Netinst")
+        assert app.contains("primary.example")
+        assert !app.text().contains("\u{202e}")
+
+        // Down arrow moves selection to Debian
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.selected_index == 1u64
+
+        // 'm' copies magnet to clipboard state
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: 109u32, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.last_copied.is_some()
+        assert (state.last_copied ?? "").contains("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+
+        // Enter opens details modal
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.modal == ModalMode.Details
+        let _ = app.draw { mut v => draw_tui(mut state, mut v) }
+        assert app.contains("Torrent details")
+        assert app.contains("Debian 12 Netinst")
+
+        // Esc closes details modal
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.modal == ModalMode.None
+
+        // 'p' opens Proxy Pool modal
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: 112u32, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.modal == ModalMode.Proxies
+        let _ = app.draw { mut v => draw_tui(mut state, mut v) }
+        assert app.contains("API Proxy Pool")
+        assert app.contains("primary.example")
+        assert app.contains("backup.example")
+
+        // Down + Enter pins backup proxy
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.preferred_index == 1u64
+
+        // Esc closes proxy modal, '?' opens help modal
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: 63u32, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert state.modal == ModalMode.Help
+        let _ = app.draw { mut v => draw_tui(mut state, mut v) }
+        assert app.contains("NODE PIRATE HELP")
+
+        // Compact terminal renders cleanly too
+        app.resize(48u16, 18u16)
+        let _ = handle_tui_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        let _ = app.draw { mut v => draw_tui(mut state, mut v) }
+        assert app.contains("NODE PIRATE")
+    }
+}
+
+test "cli parsing, conflicts, and json outputs" {
+    assert has_option_before_terminator(["search", "ubuntu", "--json"], "--json")
+    assert !has_option_before_terminator(["search", "--", "--json"], "--json")
+
+    // Verify conflict detection
+    let dir_rev_opts = parse_query_cmd_opts(["ubuntu", "--direction", "asc", "--reverse"], "search")?
+    let conflict_hit = try { validate_output_conflicts(dir_rev_opts)?; false } catch { AppError.Cli { .. } => true, _ => false }
+    assert conflict_hit
+
+    let ids_mag_opts = parse_query_cmd_opts(["ubuntu", "--ids", "--magnets"], "search")?
+    let conflict2 = try { validate_output_conflicts(ids_mag_opts)?; false } catch { AppError.Cli { .. } => true, _ => false }
+    assert conflict2
+
+    // Verify JSON error serialization for EndpointPoolError
+    let pool_err = endpoint_pool_error("search", [EndpointFailure { endpoint: "https://user:pass@api.example/", error: "HTTP 503" }])
+    let json_err = json_error_output(pool_err)
+    assert json_err.contains("ENDPOINT_POOL_FAILURE")
+    assert !json_err.contains("user")
+    assert !json_err.contains("pass")
+}

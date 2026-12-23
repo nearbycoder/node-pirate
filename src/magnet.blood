@@ -1,0 +1,71 @@
+namespace node_pirate;
+
+pub fn default_trackers() -> Vec<str> {
+    [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+    ]
+}
+
+pub fn is_valid_info_hash(value: str) -> bool {
+    if value.len() != 40u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 40u64 {
+        if !is_ascii_hex(value.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn create_magnet_uri(info_hash: str, name: str, trackers: Option<Vec<str>> = .None) -> str fails { AppError } {
+    let hash = ascii_upper(info_hash.trim())
+    if !is_valid_info_hash(hash) {
+        fail app_error("A magnet link requires a 40-character hexadecimal info hash.")
+    }
+    let clean_name = sanitize_single_line(name)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("magnet:?xt=urn:btih:")
+    out.push_str(hash)
+    out.push_str("&dn=")
+    out.push_str(url_encode_component(clean_name))
+
+    let tracker_list = match trackers {
+        .Some(t) => t,
+        .None => default_trackers(),
+    }
+    let seen: Set<str> = Set.new()
+    for raw_tracker in tracker_list {
+        let tr = sanitize_single_line(raw_tracker)
+        if !tr.is_empty() && seen.insert(tr.clone()) {
+            out.push_str("&tr=")
+            out.push_str(url_encode_component(tr))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail app_error("Failed to build magnet URI.") }
+}
+
+pub fn create_magnet_uri_for(torrent: TorrentSummary, trackers: Option<Vec<str>> = .None) -> str fails { AppError } {
+    create_magnet_uri(torrent.info_hash, torrent.name, trackers)?
+}
+
+pub fn is_magnet_uri(value: str) -> bool {
+    let lower = ascii_lower(value)
+    if !lower.starts_with("magnet:?xt=urn:btih:") {
+        return false
+    }
+    let prefix_len: u64 = 20u64
+    if lower.len() < prefix_len + 40u64 {
+        return false
+    }
+    let hash_view: view str = lower[prefix_len..prefix_len + 40u64]
+    if !is_valid_info_hash(hash_view.to_owned()) {
+        return false
+    }
+    lower.len() == prefix_len + 40u64 || lower.byte(prefix_len + 40u64) == 38u8
+}

@@ -1,0 +1,432 @@
+namespace node_pirate;
+
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991u64
+
+@derive(std.Eq, std.Show)
+pub struct ResultFilters {
+    pub min_files: Option<u64> = .None,
+    pub max_files: Option<u64> = .None,
+    pub newer_than_ms: Option<i64> = .None,
+    pub newer_than_iso: Option<str> = .None,
+    pub exclude_category: Option<Vec<u64>> = .None,
+    pub include_any: Vec<str> = [],
+    pub include: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub min_seeders: Option<u64> = .None,
+    pub min_size: Option<u64> = .None,
+    pub max_size: Option<u64> = .None,
+    pub exclude_uploader: Vec<str> = [],
+    pub uploader: Option<str> = .None,
+    pub trusted: bool = false,
+    pub after: Option<str> = .None,
+    pub after_ms: Option<i64> = .None,
+    pub before: Option<str> = .None,
+    pub before_ms_excl: Option<i64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FilterOptions {
+    pub min_files: Option<str> = .None,
+    pub max_files: Option<str> = .None,
+    pub max_age: Option<str> = .None,
+    pub exclude_category: Option<str> = .None,
+    pub include_any: Vec<str> = [],
+    pub include: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub min_seeders: Option<str> = .None,
+    pub min_size: Option<str> = .None,
+    pub max_size: Option<str> = .None,
+    pub exclude_uploader: Vec<str> = [],
+    pub uploader: Option<str> = .None,
+    pub trusted: bool = false,
+    pub after: Option<str> = .None,
+    pub before: Option<str> = .None,
+}
+
+pub fn ResultFilters.is_active(f: ResultFilters) -> bool {
+    f.min_files.is_some()
+        || f.max_files.is_some()
+        || f.newer_than_ms.is_some()
+        || f.exclude_category.is_some()
+        || !f.include_any.is_empty()
+        || !f.include.is_empty()
+        || !f.exclude.is_empty()
+        || f.min_seeders.is_some()
+        || f.min_size.is_some()
+        || f.max_size.is_some()
+        || !f.exclude_uploader.is_empty()
+        || f.uploader.is_some()
+        || f.trusted
+        || f.after.is_some()
+        || f.before.is_some()
+}
+
+pub fn parse_size(value: str) -> u64 fails { AppError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail app_error("Invalid size \"${value}\". Use bytes or a unit such as 500MB, 1.5GB, or 2GiB.")
+    }
+    // Parse leading digits(.digits)?
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    let int_digits: u64 = 0u64
+    while i < n && is_ascii_digit(trimmed.byte(i)) {
+        i = i + 1u64
+        int_digits = int_digits + 1u64
+    }
+    if int_digits == 0u64 {
+        fail app_error("Invalid size \"${value}\". Use bytes or a unit such as 500MB, 1.5GB, or 2GiB.")
+    }
+    if i < n && trimmed.byte(i) == 46u8 {
+        i = i + 1u64
+        let frac_digits: u64 = 0u64
+        while i < n && is_ascii_digit(trimmed.byte(i)) {
+            i = i + 1u64
+            frac_digits = frac_digits + 1u64
+        }
+        if frac_digits == 0u64 {
+            fail app_error("Invalid size \"${value}\". Use bytes or a unit such as 500MB, 1.5GB, or 2GiB.")
+        }
+    }
+    let num_str: view str = trimmed[0u64..i]
+    while i < n && is_ascii_space(trimmed.byte(i)) {
+        i = i + 1u64
+    }
+    let unit_raw: view str = trimmed[i..n]
+    let unit = if unit_raw.is_empty() { "B" } else { ascii_upper(unit_raw.to_owned()) }
+
+    let multiplier: f64 = if unit == "B" {
+        1.0
+    } else if unit == "KB" {
+        1000.0
+    } else if unit == "MB" {
+        1_000_000.0
+    } else if unit == "GB" {
+        1_000_000_000.0
+    } else if unit == "TB" {
+        1_000_000_000_000.0
+    } else if unit == "KIB" {
+        1024.0
+    } else if unit == "MIB" {
+        1_048_576.0
+    } else if unit == "GIB" {
+        1_073_741_824.0
+    } else if unit == "TIB" {
+        1_099_511_627_776.0
+    } else {
+        fail app_error("Invalid size \"${value}\". Use bytes or a unit such as 500MB, 1.5GB, or 2GiB.")
+    }
+
+    // Exact integer path when no decimal point
+    if !num_str.contains(".") && unit == "B" {
+        let exact = try { std.num.parse_u64(num_str.to_owned())? } catch { _ => fail app_error("Size is too large.") }
+        if exact > MAX_SAFE_INTEGER {
+            fail app_error("Size is too large.")
+        }
+        return exact
+    }
+
+    let parsed = try { std.num.parse_f64(num_str.to_owned())? } catch { _ => fail app_error("Invalid size \"${value}\".") }
+    let bytes_f = parsed * multiplier
+    if !(bytes_f >= 0.0) || bytes_f > MAX_SAFE_INTEGER.to_f64() {
+        fail app_error("Size is too large.")
+    }
+    let truncated = bytes_f.to_u64()
+    if bytes_f > truncated.to_f64() {
+        if truncated >= MAX_SAFE_INTEGER {
+            fail app_error("Size is too large.")
+        }
+        truncated + 1u64
+    } else {
+        truncated
+    }
+}
+
+fn parse_non_neg_safe_int(value: str, label: str) -> u64 fails { AppError } {
+    if !is_all_ascii_digits(value) {
+        fail app_error("${label} must be zero or a positive integer.")
+    }
+    let parsed = try { std.num.parse_u64(value)? } catch { _ => fail app_error("${label} must be zero or a positive integer.") }
+    if parsed > MAX_SAFE_INTEGER {
+        fail app_error("${label} must be zero or a positive integer.")
+    }
+    parsed
+}
+
+fn parse_duration_ms(value: str) -> i64 fails { AppError } {
+    let trimmed = value.trim()
+    if trimmed.len() < 2u64 {
+        fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+    }
+    let suffix_byte = trimmed.byte(trimmed.len() - 1u64)
+    let suffix = if suffix_byte >= 65u8 && suffix_byte <= 90u8 { suffix_byte + 32u8 } else { suffix_byte }
+    let mult: f64 = if suffix == 104u8 {
+        // 'h'
+        3_600_000.0
+    } else if suffix == 100u8 {
+        // 'd'
+        86_400_000.0
+    } else if suffix == 119u8 {
+        // 'w'
+        604_800_000.0
+    } else {
+        fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+    }
+    let num_part: view str = trimmed[0u64..trimmed.len() - 1u64]
+    // Validate digits(.digits)? strictly (no sign, no exponent)
+    let i: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < num_part.len() && is_ascii_digit(num_part.byte(i)) {
+        i = i + 1u64
+        digits = digits + 1u64
+    }
+    if digits == 0u64 {
+        fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+    }
+    if i < num_part.len() {
+        if num_part.byte(i) != 46u8 {
+            fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+        }
+        i = i + 1u64
+        let frac: u64 = 0u64
+        while i < num_part.len() && is_ascii_digit(num_part.byte(i)) {
+            i = i + 1u64
+            frac = frac + 1u64
+        }
+        if frac == 0u64 || i != num_part.len() {
+            fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+        }
+    }
+    let amount = try { std.num.parse_f64(num_part.to_owned())? } catch {
+        _ => fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+    }
+    let age_f = amount * mult
+    if !(age_f > 0.0) || age_f > 8_640_000_000_000_000.0 {
+        fail app_error("--max-age must be a positive duration such as 12h, 7d, or 2w.")
+    }
+    age_f.to_i64()
+}
+
+pub fn parse_filters(options: FilterOptions, now_ms: i64) -> ResultFilters fails { AppError } {
+    let filters = ResultFilters {}
+    if options.max_age is .Some(raw_age) {
+        let age_ms = parse_duration_ms(raw_age)?
+        let cutoff = now_ms - age_ms
+        filters.newer_than_ms = .Some(cutoff)
+        filters.newer_than_iso = .Some(format_iso8601(cutoff))
+    }
+    if options.exclude_category is .Some(cat) {
+        filters.exclude_category = .Some(parse_category(.Some(cat.clone()))?)
+    }
+    if !options.include.is_empty() {
+        let cleaned: Vec<str> = []
+        for term in options.include {
+            let t = term.trim()
+            if t.is_empty() {
+                fail app_error("--include requires non-empty text.")
+            }
+            cleaned.push(t)
+        }
+        filters.include = move cleaned
+    }
+    if !options.include_any.is_empty() {
+        let cleaned: Vec<str> = []
+        for term in options.include_any {
+            let t = term.trim()
+            if t.is_empty() {
+                fail app_error("--include-any requires non-empty text.")
+            }
+            cleaned.push(t)
+        }
+        filters.include_any = move cleaned
+    }
+    if !options.exclude.is_empty() {
+        let cleaned: Vec<str> = []
+        for term in options.exclude {
+            let t = term.trim()
+            if t.is_empty() {
+                fail app_error("--exclude requires non-empty text.")
+            }
+            cleaned.push(t)
+        }
+        filters.exclude = move cleaned
+    }
+    if !options.exclude_uploader.is_empty() {
+        let cleaned: Vec<str> = []
+        for term in options.exclude_uploader {
+            let t = term.trim()
+            if t.is_empty() {
+                fail app_error("--exclude-uploader requires non-empty text.")
+            }
+            cleaned.push(t)
+        }
+        filters.exclude_uploader = move cleaned
+    }
+    if options.min_seeders is .Some(v) {
+        filters.min_seeders = .Some(parse_non_neg_safe_int(v, "min-seeders")?)
+    }
+    if options.min_files is .Some(v) {
+        filters.min_files = .Some(parse_non_neg_safe_int(v, "min-files")?)
+    }
+    if options.max_files is .Some(v) {
+        filters.max_files = .Some(parse_non_neg_safe_int(v, "max-files")?)
+    }
+    if filters.min_files is .Some(mn) && filters.max_files is .Some(mx) {
+        if mn > mx {
+            fail app_error("--min-files cannot exceed --max-files.")
+        }
+    }
+    if options.min_size is .Some(v) {
+        filters.min_size = .Some(parse_size(v)?)
+    }
+    if options.max_size is .Some(v) {
+        filters.max_size = .Some(parse_size(v)?)
+    }
+    if filters.min_size is .Some(mn) && filters.max_size is .Some(mx) {
+        if mn > mx {
+            fail app_error("--min-size cannot exceed --max-size.")
+        }
+    }
+    if options.uploader is .Some(u) {
+        let trimmed = u.trim()
+        if trimmed.is_empty() {
+            fail app_error("--uploader requires a non-empty name.")
+        }
+        filters.uploader = .Some(trimmed)
+    }
+    if options.trusted {
+        filters.trusted = true
+    }
+    if options.after is .Some(d) {
+        let ms = try { parse_yyyy_mm_dd_epoch_ms(d)? } catch {
+            _ => fail app_error("--after must be a valid date in YYYY-MM-DD format.")
+        }
+        filters.after = .Some(d.clone())
+        filters.after_ms = .Some(ms)
+    }
+    if options.before is .Some(d) {
+        let ms = try { parse_yyyy_mm_dd_epoch_ms(d)? } catch {
+            _ => fail app_error("--before must be a valid date in YYYY-MM-DD format.")
+        }
+        filters.before = .Some(d.clone())
+        filters.before_ms_excl = .Some(ms + 86_400_000i64)
+    }
+    if filters.after is .Some(a) && filters.before is .Some(b) {
+        if a > b {
+            fail app_error("--after cannot be later than --before.")
+        }
+    }
+    filters
+}
+
+pub fn matches_filters(torrent: TorrentSummary, filters: ResultFilters) -> bool {
+    let lower_name = ascii_lower(torrent.name)
+    if filters.exclude_category is .Some(exc_cats) {
+        if matches_category(torrent.category, exc_cats) {
+            return false
+        }
+    }
+    for term in filters.include {
+        if !lower_name.contains(ascii_lower(term)) {
+            return false
+        }
+    }
+    if !filters.include_any.is_empty() {
+        let any_hit = false
+        for term in filters.include_any {
+            if lower_name.contains(ascii_lower(term)) {
+                any_hit = true
+                break
+            }
+        }
+        if !any_hit {
+            return false
+        }
+    }
+    for term in filters.exclude {
+        if lower_name.contains(ascii_lower(term)) {
+            return false
+        }
+    }
+    if filters.min_seeders is .Some(mn) && torrent.seeders < mn {
+        return false
+    }
+    if filters.min_files is .Some(mn) && torrent.file_count < mn {
+        return false
+    }
+    if filters.max_files is .Some(mx) && torrent.file_count > mx {
+        return false
+    }
+    if filters.min_size is .Some(mn) && torrent.size < mn {
+        return false
+    }
+    if filters.max_size is .Some(mx) && torrent.size > mx {
+        return false
+    }
+    if filters.uploader is .Some(u) {
+        if !equals_ignore_case(torrent.username, u) {
+            return false
+        }
+    }
+    for exc_u in filters.exclude_uploader {
+        if equals_ignore_case(torrent.username, exc_u) {
+            return false
+        }
+    }
+    if filters.trusted {
+        let st = ascii_lower(torrent.status)
+        if st != "trusted" && st != "vip" {
+            return false
+        }
+    }
+    if filters.newer_than_ms is .Some(cutoff) && torrent.added_ms < cutoff {
+        return false
+    }
+    if filters.after_ms is .Some(after_ms) && torrent.added_ms < after_ms {
+        return false
+    }
+    if filters.before_ms_excl is .Some(before_excl) && torrent.added_ms >= before_excl {
+        return false
+    }
+    true
+}
+
+pub fn filter_response(
+    response: SearchResponse,
+    filters: ResultFilters,
+    limit: u64,
+    offset: u64 = 0u64,
+) -> SearchResponse {
+    let matched: Vec<TorrentSummary> = []
+    for t in response.results {
+        if matches_filters(t, filters) {
+            matched.push(t.clone())
+        }
+    }
+    let available = matched.len()
+    let sliced: Vec<TorrentSummary> = []
+    if offset < available {
+        let end = if limit == 0u64 {
+            available
+        } else {
+            let cap = offset + limit
+            if cap < available { cap } else { available }
+        }
+        let i = offset
+        while i < end {
+            sliced.push(matched[i].clone())
+            i = i + 1u64
+        }
+    }
+    let active = filters.is_active()
+    SearchResponse {
+        endpoint: response.endpoint.clone(),
+        results: move sliced,
+        available_results: available,
+        has_unfiltered: active,
+        unfiltered_results: if active { response.results.len() } else { 0u64 },
+        offset,
+        partial: response.partial,
+        failed_sources: response.failed_sources,
+    }
+}

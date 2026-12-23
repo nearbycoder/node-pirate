@@ -1,0 +1,314 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SupportedShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+pub fn resolve_completion_shell(value: Option<str>, shell_env: Option<str>) -> SupportedShell fails { AppError } {
+    let detected = match value {
+        .Some(v) => ascii_lower(v.trim()),
+        .None => match shell_env {
+            .Some(env_path) => {
+                let parts = env_path.split("/")
+                let last = if parts.is_empty() { "" } else { parts[parts.len() - 1u64] }
+                ascii_lower(last.trim())
+            }
+            .None => "",
+        },
+    }
+    if detected == "bash" { return SupportedShell.Bash }
+    if detected == "zsh" { return SupportedShell.Zsh }
+    if detected == "fish" { return SupportedShell.Fish }
+    let label = if detected.is_empty() { "unspecified" } else { detected }
+    fail app_error("Unknown shell \"${label}\". Use bash, zsh, or fish.")
+}
+
+pub fn completion_script(shell: SupportedShell) -> str {
+    match shell {
+        SupportedShell.Bash => r#"_node_pirate_completion() {
+  local candidate
+  COMPREPLY=()
+  while IFS= read -r candidate; do
+    [[ -n $candidate ]] && COMPREPLY+=("$candidate")
+  done < <(node-pirate __complete -- "${COMP_WORDS[@]:1}")
+}
+complete -F _node_pirate_completion node-pirate"#,
+        SupportedShell.Zsh => r#"#compdef node-pirate
+_node_pirate_completion() {
+  local -a candidates
+  candidates=("${(@f)$(node-pirate __complete -- "${words[@]:1}")}")
+  compadd -- $candidates
+}
+compdef _node_pirate_completion node-pirate"#,
+        SupportedShell.Fish => r#"function __node_pirate_completion
+  set -l tokens (commandline -opc)
+  set -l current (commandline -ct)
+  command node-pirate __complete -- $tokens[2..-1] $current
+end
+complete -c node-pirate -f -a '(__node_pirate_completion)'"#,
+    }
+}
+
+fn all_commands() -> Vec<str> {
+    ["tui", "search", "filter", "top", "details", "magnet", "imdb", "download", "endpoints", "categories", "config", "completion"]
+}
+
+fn global_options() -> Vec<str> {
+    ["--help", "--version", "--endpoint", "--config", "--timeout", "--fastest"]
+}
+
+fn filter_flag_options() -> Vec<str> {
+    [
+        "--no-trackers", "--wide", "--columns", "--jsonl", "--format", "--strict", "--fail-empty",
+        "--count", "--offset", "--min-files", "--max-files", "--max-age", "--exclude-category",
+        "--exclude-uploader", "--include-any", "--include", "--exclude", "--min-seeders",
+        "--min-size", "--max-size", "--uploader", "--trusted", "--after", "--before", "--ids", "--magnets",
+    ]
+}
+
+fn options_for_command(cmd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cmd == "tui" {
+        out = [
+            "--exclude-category", "--include-any", "--include", "--exclude", "--min-seeders",
+            "--min-files", "--max-files", "--min-size", "--max-size", "--exclude-uploader",
+            "--uploader", "--trusted", "--max-age", "--after", "--before", "--help", "--view",
+            "--category", "--sort", "--direction", "--reverse",
+        ]
+    } else if cmd == "search" {
+        out = filter_flag_options()
+        for o in ["--help", "--title", "--category", "--sort", "--direction", "--reverse", "--order", "--limit", "--json", "--magnet"] {
+            out.push(o.clone())
+        }
+    } else if cmd == "top" || cmd == "filter" {
+        out = filter_flag_options()
+        for o in ["--help", "--category", "--sort", "--direction", "--reverse", "--limit", "--json", "--magnet"] {
+            out.push(o.clone())
+        }
+    } else if cmd == "details" {
+        out = ["--no-trackers", "--help", "--json", "--magnet"]
+    } else if cmd == "magnet" {
+        out = ["--no-trackers", "--help"]
+    } else if cmd == "imdb" {
+        out = ["--help", "--search"]
+    } else if cmd == "download" {
+        out = ["--no-trackers", "--help", "--id"]
+    } else if cmd == "endpoints" {
+        out = ["--help", "--json", "--strict", "--sort"]
+    } else if cmd == "categories" || cmd == "config" {
+        out = ["--help", "--json"]
+    } else if cmd == "completion" {
+        out = ["--help"]
+    }
+    for g in global_options() {
+        out.push(g.clone())
+    }
+    out
+}
+
+fn is_value_option(opt: str) -> bool {
+    opt == "--endpoint" || opt == "-e" || opt == "--config" || opt == "--timeout"
+        || opt == "--title" || opt == "-t" || opt == "--view" || opt == "--category" || opt == "-c"
+        || opt == "--sort" || opt == "-s" || opt == "--direction" || opt == "--order" || opt == "-o"
+        || opt == "--limit" || opt == "-l" || opt == "--id" || opt == "-i"
+        || opt == "--columns" || opt == "--format" || opt == "--offset"
+        || opt == "--min-files" || opt == "--max-files" || opt == "--max-age"
+        || opt == "--exclude-category" || opt == "--exclude-uploader"
+        || opt == "--include-any" || opt == "--include" || opt == "--exclude"
+        || opt == "--min-seeders" || opt == "--min-size" || opt == "--max-size"
+        || opt == "--uploader" || opt == "--after" || opt == "--before"
+}
+
+fn value_candidates_for(opt: str) -> Vec<str> {
+    if opt == "--format" { return ["csv", "tsv"] }
+    if opt == "--columns" { return all_table_column_names() }
+    if opt == "--category" || opt == "-c" || opt == "--exclude-category" {
+        return ["all", "audio", "movies", "tv", "video", "applications", "games", "other"]
+    }
+    if opt == "--sort" || opt == "-s" {
+        return ["category", "seeders", "leechers", "date", "size", "name"]
+    }
+    if opt == "--order" || opt == "-o" { return ["s", "l"] }
+    if opt == "--direction" { return ["asc", "desc"] }
+    if opt == "--view" { return ["all", "day", "24h", "week", "7d", "search"] }
+    []
+}
+
+fn filter_candidates(candidates: Vec<str>, prefix: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for c in candidates {
+        if c.starts_with(prefix) && seen.insert(c.clone()) {
+            out.push(c.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+fn complete_value(option: str, current: str) -> Vec<str> {
+    let is_csv_opt = option == "--category" || option == "-c" || option == "--exclude-category" || option == "--columns"
+    if is_csv_opt && current.contains(",") {
+        let last_comma: u64 = 0u64
+        let i: u64 = 0u64
+        while i < current.len() {
+            if current.byte(i) == 44u8 {
+                last_comma = i
+            }
+            i = i + 1u64
+        }
+        let prefix_view: view str = current[0u64..last_comma + 1u64]
+        let prefix = prefix_view.to_owned()
+        let tail_view: view str = current[last_comma + 1u64..current.len()]
+        let selected = prefix.split(",")
+        let matched = filter_candidates(value_candidates_for(option), tail_view.to_owned())
+        let out: Vec<str> = []
+        for m in matched {
+            if !selected.contains(m) {
+                out.push("${prefix}${m}")
+            }
+        }
+        return out
+    }
+    filter_candidates(value_candidates_for(option), current)
+}
+
+fn find_command_in(words: Vec<str>) -> Option<(str, u64)> {
+    let cmds = all_commands()
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i]
+        if w == "--endpoint" || w == "-e" || w == "--config" || w == "--timeout" {
+            i = i + 2u64
+            continue
+        }
+        if w.starts_with("-") {
+            i = i + 1u64
+            continue
+        }
+        if cmds.contains(w) {
+            return .Some((w.clone(), i))
+        }
+        return .None
+    }
+    .None
+}
+
+fn command_operands(words: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let options_ended = false
+    let i = start
+    while i < words.len() {
+        let w = words[i]
+        if !options_ended && w == "--" {
+            options_ended = true
+            i = i + 1u64
+            continue
+        }
+        if !options_ended && is_value_option(w) {
+            i = i + 2u64
+            continue
+        }
+        if !options_ended && w.starts_with("-") {
+            i = i + 1u64
+            continue
+        }
+        out.push(w.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn completion_candidates(words: Vec<str>) -> Vec<str> {
+    let current = if words.is_empty() { "" } else { words[words.len() - 1u64].clone() }
+    let completed: Vec<str> = []
+    if words.len() > 1u64 {
+        let i: u64 = 0u64
+        while i + 1u64 < words.len() {
+            completed.push(words[i].clone())
+            i = i + 1u64
+        }
+    }
+    if completed.contains("--") {
+        return []
+    }
+    let previous: Option<str> = if completed.is_empty() { .None } else { .Some(completed[completed.len() - 1u64].clone()) }
+
+    // Inline --option=value
+    if current.starts_with("--") && current.contains("=") {
+        let eq = try { current.find("=")? } catch { std.NotFound { .. } => 0u64 }
+        if eq > 2u64 {
+            let opt_v: view str = current[0u64..eq]
+            let val_v: view str = current[eq + 1u64..current.len()]
+            let opt = opt_v.to_owned()
+            if is_value_option(opt) {
+                let vals = complete_value(opt, val_v.to_owned())
+                let out: Vec<str> = []
+                for v in vals {
+                    out.push("${opt}=${v}")
+                }
+                return out
+            }
+        }
+    }
+
+    // Bash treats = as a word break
+    if previous is .Some(prev) && prev == "=" && completed.len() >= 2u64 {
+        let before_eq = completed[completed.len() - 2u64]
+        if is_value_option(before_eq) {
+            return complete_value(before_eq, current)
+        }
+    }
+
+    if previous is .Some(prev) && is_value_option(prev) {
+        let val = if current == "=" { "" } else { current }
+        return complete_value(prev, val)
+    }
+
+    let ctx = find_command_in(completed)
+    match ctx {
+        .None => {
+            let all = all_commands()
+            for g in global_options() {
+                all.push(g.clone())
+            }
+            filter_candidates(all, current)
+        }
+        .Some(pair) => {
+            let cmd = pair.0
+            let cmd_idx = pair.1
+            let cmd_opts = options_for_command(cmd)
+            if current.starts_with("-") {
+                return filter_candidates(cmd_opts, current)
+            }
+            let operands = command_operands(completed, cmd_idx + 1u64)
+            if cmd == "config" && operands.is_empty() {
+                let cands: Vec<str> = ["init"]
+                for o in cmd_opts { cands.push(o.clone()) }
+                return filter_candidates(cands, current)
+            }
+            if cmd == "top" && operands.is_empty() {
+                let cands: Vec<str> = ["day", "24h", "week", "7d", "all"]
+                if current.is_empty() {
+                    for o in cmd_opts { cands.push(o.clone()) }
+                }
+                return filter_candidates(cands, current)
+            }
+            if cmd == "completion" && operands.is_empty() {
+                let cands: Vec<str> = ["bash", "zsh", "fish"]
+                if current.is_empty() {
+                    for o in cmd_opts { cands.push(o.clone()) }
+                }
+                return filter_candidates(cands, current)
+            }
+            if current.is_empty() {
+                filter_candidates(cmd_opts, current)
+            } else {
+                []
+            }
+        }
+    }
+}

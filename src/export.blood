@@ -1,0 +1,61 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ExportFormat {
+    Csv,
+    Tsv,
+}
+
+fn format_delimited_text_cell(value: str, delimiter: str) -> str {
+    let text = sanitize_single_line(value)
+    // Prevent spreadsheet formula execution when exported metadata is opened.
+    let trimmed = text.trim()
+    if !trimmed.is_empty() {
+        let first = trimmed.byte(0u64)
+        if first == 61u8 || first == 43u8 || first == 64u8 || first == 45u8 {
+            text = "'${text}"
+        }
+    }
+    if text.contains(delimiter) || text.contains("\"") || text.contains("\r") || text.contains("\n") {
+        let escaped = text.replace("\"", "\"\"")
+        return "\"${escaped}\""
+    }
+    text
+}
+
+pub fn delimited_results(
+    torrents: Vec<TorrentSummary>,
+    format: ExportFormat,
+    include_magnet: bool = false,
+    trackers: Option<Vec<str>> = .None,
+) -> str fails { AppError } {
+    let delimiter = match format {
+        ExportFormat.Csv => ",",
+        ExportFormat.Tsv => "\t",
+    }
+    let header: Vec<str> = ["id", "name", "seeders", "leechers", "size", "fileCount", "category", "username", "status", "addedAt"]
+    if include_magnet {
+        header.push("magnet")
+    }
+    let lines: Vec<str> = [std.text.join(header, delimiter)]
+    for torrent in torrents {
+        let cells: Vec<str> = [
+            format_delimited_text_cell(torrent.id, delimiter),
+            format_delimited_text_cell(torrent.name, delimiter),
+            "${torrent.seeders}",
+            "${torrent.leechers}",
+            "${torrent.size}",
+            "${torrent.file_count}",
+            "${torrent.category}",
+            format_delimited_text_cell(torrent.username, delimiter),
+            format_delimited_text_cell(torrent.status, delimiter),
+            format_iso8601(torrent.added_ms),
+        ]
+        if include_magnet {
+            let magnet = create_magnet_uri_for(torrent, trackers)?
+            cells.push(format_delimited_text_cell(magnet, delimiter))
+        }
+        lines.push(std.text.join(cells, delimiter))
+    }
+    std.text.join(lines, "\n")
+}

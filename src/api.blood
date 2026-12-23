@@ -1,0 +1,905 @@
+namespace node_pirate;
+
+pub const MAX_RESPONSE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_SEARCH_RESULTS: u64 = 5_000u64
+pub const MAX_REDIRECTS: u64 = 3u64
+pub const MAX_NAME_LENGTH: u64 = 512u64
+pub const MAX_USERNAME_LENGTH: u64 = 128u64
+pub const MAX_STATUS_LENGTH: u64 = 64u64
+pub const MAX_IMDB_ID_LENGTH: u64 = 32u64
+pub const MAX_DESCRIPTION_LENGTH: u64 = 64u64 * 1024u64
+pub const MIN_TORRENT_TIMESTAMP_SECONDS: i64 = 946_684_800i64 // 2000-01-01T00:00:00Z
+pub const MAX_TORRENT_TIMESTAMP_SECONDS: i64 = 4_102_444_800i64 // 2100-01-01T00:00:00Z
+
+pub struct FeedCacheEntry {
+    pub expires_at_ms: i64,
+    pub endpoint: str,
+    pub results: Vec<TorrentSummary>,
+}
+
+pub struct ApiBayClient {
+    pub endpoints: Vec<str>,
+    pub stats: Vec<EndpointStats>,
+    priv request_endpoints: Vec<str>,
+    pub timeout_ms: u64,
+    pub feed_cache_ttl_ms: u64,
+    priv feed_cache: Map<str, FeedCacheEntry>,
+    pub preferred_index: u64,
+}
+
+pub fn ApiBayClient.new(
+    endpoints: Vec<str> = [],
+    timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    feed_cache_ttl_ms: u64 = 120_000u64,
+) -> ApiBayClient fails { AppError } {
+    let candidates = if endpoints.is_empty() { default_endpoints() } else { endpoints.clone() }
+    let seen: Set<str> = Set.new()
+    let req_eps: Vec<str> = []
+    let pub_eps: Vec<str> = []
+    let stats: Vec<EndpointStats> = []
+    for raw in candidates {
+        let norm = normalize_endpoint(raw)?
+        if seen.insert(norm.clone()) {
+            let red = redact_endpoint(norm)
+            req_eps.push(norm)
+            pub_eps.push(red.clone())
+            stats.push(EndpointStats { endpoint: red })
+        }
+    }
+    if req_eps.is_empty() {
+        fail app_error("At least one API endpoint is required.")
+    }
+    ApiBayClient {
+        endpoints: move pub_eps,
+        stats: move stats,
+        request_endpoints: move req_eps,
+        timeout_ms,
+        feed_cache_ttl_ms,
+        feed_cache: Map.new(),
+        preferred_index: 0u64,
+    }
+}
+
+pub fn ApiBayClient.pin_endpoint(mut client: ApiBayClient, index: u64) -> bool {
+    if index >= client.request_endpoints.len() {
+        return false
+    }
+    client.preferred_index = index
+    true
+}
+
+pub fn ApiBayClient.preferred_endpoint(client: ApiBayClient) -> str {
+    if client.endpoints.is_empty() {
+        return ""
+    }
+    client.endpoints[client.preferred_index].clone()
+}
+
+pub fn ApiBayClient.stat_for(client: ApiBayClient, redacted_endpoint: str) -> Option<EndpointStats> {
+    for st in client.stats {
+        if st.endpoint == redacted_endpoint {
+            return .Some(st.clone())
+        }
+    }
+    .None
+}
+
+fn record_success(mut client: ApiBayClient, index: u64, latency_ms: u64) {
+    if index < client.stats.len() {
+        let old = client.stats[index].clone()
+        let ep_name = old.endpoint.clone()
+        let updated = EndpointStats {
+            endpoint: ep_name,
+            failures: old.failures,
+            successes: old.successes + 1u64,
+            last_error: .None,
+            last_latency_ms: .Some(latency_ms),
+        }
+        let _ = try { std.Vec.replace(mut client.stats, index, move updated)? } catch { std.NotFound { .. } => old }
+    }
+}
+
+fn record_failure(mut client: ApiBayClient, index: u64, latency_ms: u64, err_msg: str) {
+    if index < client.stats.len() {
+        let old = client.stats[index].clone()
+        let ep_name = old.endpoint.clone()
+        let updated = EndpointStats {
+            endpoint: ep_name,
+            failures: old.failures + 1u64,
+            successes: old.successes,
+            last_error: .Some(err_msg.clone()),
+            last_latency_ms: .Some(latency_ms),
+        }
+        let _ = try { std.Vec.replace(mut client.stats, index, move updated)? } catch { std.NotFound { .. } => old }
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+pub fn ApiBayClient.search(
+    mut client: ApiBayClient,
+    options: SearchOptions,
+) -> SearchResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+    let query = options.query.trim()
+    if query.is_empty() {
+        fail app_error("Search query cannot be empty.")
+    }
+    let cats: Vec<u64> = if options.category.is_empty() { [0u64] } else { options.category.clone() }
+    let merged: Vec<TorrentSummary> = []
+    let first_endpoint: Option<str> = .None
+    let first_error: Option<AppError> = .None
+    let failed_sources: u64 = 0u64
+
+    for cat in cats {
+        let params: Vec<(str, str)> = [("q", query.clone()), ("cat", "${cat}")]
+        let res = try {
+            let (ep, rows) = client.request_search("search", "q.php", params)?
+            if first_endpoint.is_none() {
+                first_endpoint = .Some(ep)
+            }
+            for row in move rows {
+                merged.push(move row)
+            }
+            true
+        } catch {
+            e => {
+                failed_sources = failed_sources + 1u64
+                if first_error.is_none() {
+                    first_error = .Some(e)
+                }
+                false
+            }
+        }
+        let _ = res
+    }
+
+    let endpoint = match first_endpoint {
+        .Some(ep) => ep,
+        .None => match first_error {
+            .Some(e) => fail e,
+            .None => fail app_error("Every configured source failed without reporting an error."),
+        },
+    }
+
+    let sorted = sort_torrents(dedupe_torrents(merged), options.sort, options.reverse)
+    let available = sorted.len()
+    let capped = if options.limit == 0u64 || options.limit >= available {
+        move sorted
+    } else {
+        let out: Vec<TorrentSummary> = []
+        let i: u64 = 0u64
+        while i < options.limit {
+            out.push(sorted[i].clone())
+            i = i + 1u64
+        }
+        out
+    }
+
+    SearchResponse {
+        endpoint,
+        results: move capped,
+        available_results: available,
+        partial: failed_sources > 0u64,
+        failed_sources,
+    }
+}
+
+fn recent_category_values(category: Vec<u64>) -> Vec<u64> {
+    if category.is_empty() || (category.len() == 1u64 && category[0] == 0u64) {
+        return [100u64, 200u64, 300u64, 400u64, 600u64]
+    }
+    category.clone()
+}
+
+pub fn ApiBayClient.top(
+    mut client: ApiBayClient,
+    options: TopOptions,
+) -> SearchResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+    let category: Vec<u64> = if options.category.is_empty() { [0u64] } else { options.category.clone() }
+    let primary_cats = if options.period == TopPeriod.All && category.len() == 1u64 && category[0] == 0u64 {
+        recent_category_values(category)
+    } else {
+        category.clone()
+    }
+
+    let primary_paths: Vec<str> = []
+    if options.period == TopPeriod.Day {
+        primary_paths.push("precompiled/data_top100_48h.json")
+    } else {
+        for v in primary_cats {
+            let suffix = if v == 0u64 { "all" } else { "${v}" }
+            primary_paths.push("precompiled/data_top100_${suffix}.json")
+        }
+    }
+
+    let supplements: Vec<str> = match options.period {
+        TopPeriod.Day => ["precompiled/data_top100_recent.json"],
+        TopPeriod.Week => ["precompiled/data_top100_48h.json", "precompiled/data_top100_recent.json"],
+        TopPeriod.All => [],
+    }
+
+    let feed_paths: Vec<(str, Vec<(str, str)>)> = []
+    let added_paths: Set<str> = Set.new()
+    for p in primary_paths {
+        if added_paths.insert(p.clone()) {
+            feed_paths.push((p.clone(), []))
+        }
+    }
+    for s in supplements {
+        if added_paths.insert(s.clone()) {
+            feed_paths.push((s.clone(), []))
+        }
+    }
+    if options.period == TopPeriod.Week {
+        for cat_id in recent_category_values(category) {
+            feed_paths.push(("q.php", [("q", "category:${cat_id}:0"), ("cat", "0")]))
+        }
+    }
+
+    let merged: Vec<TorrentSummary> = []
+    let first_endpoint: Option<str> = .None
+    let first_error: Option<AppError> = .None
+    let failed_sources: u64 = 0u64
+
+    for item in feed_paths {
+        let path = item.0
+        let params = item.1
+        let ok = try {
+            let (ep, rows) = client.fetch_feed(path, params, options.refresh)?
+            if first_endpoint.is_none() {
+                first_endpoint = .Some(ep)
+            }
+            for row in move rows {
+                merged.push(move row)
+            }
+            true
+        } catch {
+            e => {
+                failed_sources = failed_sources + 1u64
+                if first_error.is_none() {
+                    first_error = .Some(e)
+                }
+                false
+            }
+        }
+        let _ = ok
+    }
+
+    let endpoint = match first_endpoint {
+        .Some(ep) => ep,
+        .None => match first_error {
+            .Some(e) => fail e,
+            .None => fail app_error("Every configured source failed without reporting an error."),
+        },
+    }
+
+    let now_ms = wall_ms()
+    let has_cutoff = options.period != TopPeriod.All
+    let cutoff_ms: i64 = match options.period {
+        TopPeriod.Day => now_ms - 86_400_000i64,
+        TopPeriod.Week => now_ms - 604_800_000i64,
+        TopPeriod.All => 0i64,
+    }
+
+    let filtered: Vec<TorrentSummary> = []
+    for t in move merged {
+        if has_cutoff && t.added_ms < cutoff_ms {
+            continue
+        }
+        if !matches_category(t.category, category) {
+            continue
+        }
+        filtered.push(move t)
+    }
+
+    let sorted = sort_torrents(dedupe_torrents(filtered), options.sort, options.reverse)
+    let available = sorted.len()
+    let capped = if options.limit == 0u64 || options.limit >= available {
+        move sorted
+    } else {
+        let out: Vec<TorrentSummary> = []
+        let i: u64 = 0u64
+        while i < options.limit {
+            out.push(sorted[i].clone())
+            i = i + 1u64
+        }
+        out
+    }
+
+    SearchResponse {
+        endpoint,
+        results: move capped,
+        available_results: available,
+        partial: failed_sources > 0u64,
+        failed_sources,
+    }
+}
+
+pub fn ApiBayClient.details(
+    mut client: ApiBayClient,
+    id: str,
+) -> DetailsResponse needs { http.Client, std.sys.Clock } fails { AppError } {
+    if !is_torrent_id(id) {
+        fail app_error("Torrent ID must contain 1-${MAX_TORRENT_ID_LENGTH} ASCII digits.")
+    }
+    let params: Vec<(str, str)> = [("id", id.clone())]
+    let (endpoint, details) = client.request_details("details", "t.php", params)?
+    if details.summary.id == "0" {
+        fail app_error("Torrent ${id} was not found.")
+    }
+    DetailsResponse { endpoint, torrent: move details }
+}
+
+pub fn ApiBayClient.health(client: ApiBayClient) -> Vec<EndpointHealth> needs { http.Client, std.sys.Clock } {
+    let out: Vec<EndpointHealth> = []
+    let params: Vec<(str, str)> = [("q", "__node_pirate_healthcheck__"), ("cat", "0")]
+    for ep in client.request_endpoints {
+        let timer = std.time.Timer.start()
+        let red = redact_endpoint(ep)
+        let probe = try {
+            let body = fetch_json_bytes(ep, "q.php", params, client.timeout_ms)?
+            let _ = parse_search_payload(body.view_of())?
+            EndpointHealth {
+                url: red.clone(),
+                ok: true,
+                latency_ms: timer.elapsed_ms(),
+                error: .None,
+            }
+        } catch {
+            e => EndpointHealth {
+                url: red.clone(),
+                ok: false,
+                latency_ms: timer.elapsed_ms(),
+                error: .Some(safe_diagnostic(e.message())),
+            }
+        }
+        out.push(move probe)
+    }
+    out
+}
+
+/// Probes all configured endpoints and pins the lowest-latency healthy mirror as preferred.
+pub fn ApiBayClient.select_fastest(mut client: ApiBayClient) -> Vec<EndpointHealth> needs { http.Client, std.sys.Clock } {
+    let health_list = client.health()
+    let best_idx: Option<u64> = .None
+    let best_ms: u64 = 0u64
+    let i: u64 = 0u64
+    while i < health_list.len() {
+        let h = health_list[i]
+        if h.ok {
+            record_success(mut client, i, h.latency_ms)
+            if best_idx.is_none() || h.latency_ms < best_ms {
+                best_idx = .Some(i)
+                best_ms = h.latency_ms
+            }
+        } else {
+            record_failure(mut client, i, h.latency_ms, h.error ?? "probe failed")
+        }
+        i = i + 1u64
+    }
+    if best_idx is .Some(idx) {
+        client.preferred_index = idx
+    }
+    health_list
+}
+
+fn feed_cache_key(path: str, params: Vec<(str, str)>) -> str {
+    if params.is_empty() {
+        return path.clone()
+    }
+    let pairs: Vec<(str, str)> = params.clone()
+    pairs.sort_by { (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str(path)
+    out.push_byte(63u8)
+    let i: u64 = 0u64
+    for p in pairs {
+        if i > 0u64 {
+            out.push_byte(38u8)
+        }
+        out.push_str(url_encode_component(p.0))
+        out.push_byte(61u8)
+        out.push_str(url_encode_component(p.1))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => path.clone() }
+}
+
+fn ApiBayClient.fetch_feed(
+    mut client: ApiBayClient,
+    path: str,
+    params: Vec<(str, str)>,
+    refresh: bool,
+) -> (str, Vec<TorrentSummary>) needs { http.Client, std.sys.Clock } fails { AppError } {
+    let key = feed_cache_key(path, params)
+    let now = wall_ms()
+    if !refresh {
+        if client.feed_cache.lookup(key) is .Some(entry) {
+            if entry.expires_at_ms > now {
+                return (entry.endpoint, entry.results)
+            }
+        }
+    }
+    let (ep, rows) = client.request_search("top feed", path, params)?
+    if client.feed_cache_ttl_ms > 0u64 {
+        let entry = FeedCacheEntry {
+            expires_at_ms: now + client.feed_cache_ttl_ms.to_i64(),
+            endpoint: ep.clone(),
+            results: rows.clone(),
+        }
+        client.feed_cache.insert(key, move entry)
+    }
+    (ep, rows)
+}
+
+fn ApiBayClient.request_search(
+    mut client: ApiBayClient,
+    operation: str,
+    path: str,
+    params: Vec<(str, str)>,
+) -> (str, Vec<TorrentSummary>) needs { http.Client, std.sys.Clock } fails { AppError } {
+    let failures: Vec<EndpointFailure> = []
+    let count = client.request_endpoints.len()
+    let offset: u64 = 0u64
+    while offset < count {
+        let index = (client.preferred_index + offset) % count
+        let endpoint = client.request_endpoints[index].clone()
+        let timer = std.time.Timer.start()
+        let attempt: Result<Vec<TorrentSummary>, AppError> = try {
+            let body = fetch_json_bytes(endpoint, path, params, client.timeout_ms)?
+            let rows = parse_search_payload(body.view_of())?
+            .Ok(rows)
+        } catch {
+            e => .Err(e)
+        }
+        let elapsed = timer.elapsed_ms()
+        match move attempt {
+            .Ok(rows) => {
+                record_success(mut client, index, elapsed)
+                client.preferred_index = index
+                return (redact_endpoint(endpoint), move rows)
+            }
+            .Err(e) => {
+                let msg = safe_diagnostic(e.message())
+                record_failure(mut client, index, elapsed, msg.clone())
+                failures.push(EndpointFailure { endpoint: redact_endpoint(endpoint), error: msg })
+            }
+        }
+        offset = offset + 1u64
+    }
+    fail endpoint_pool_error(operation, move failures)
+}
+
+fn ApiBayClient.request_details(
+    mut client: ApiBayClient,
+    operation: str,
+    path: str,
+    params: Vec<(str, str)>,
+) -> (str, TorrentDetails) needs { http.Client, std.sys.Clock } fails { AppError } {
+    let failures: Vec<EndpointFailure> = []
+    let count = client.request_endpoints.len()
+    let offset: u64 = 0u64
+    while offset < count {
+        let index = (client.preferred_index + offset) % count
+        let endpoint = client.request_endpoints[index].clone()
+        let timer = std.time.Timer.start()
+        let attempt: Result<TorrentDetails, AppError> = try {
+            let body = fetch_json_bytes(endpoint, path, params, client.timeout_ms)?
+            let det = parse_details_payload(body.view_of())?
+            .Ok(det)
+        } catch {
+            e => .Err(e)
+        }
+        let elapsed = timer.elapsed_ms()
+        match move attempt {
+            .Ok(det) => {
+                record_success(mut client, index, elapsed)
+                client.preferred_index = index
+                return (redact_endpoint(endpoint), move det)
+            }
+            .Err(e) => {
+                let msg = safe_diagnostic(e.message())
+                record_failure(mut client, index, elapsed, msg.clone())
+                failures.push(EndpointFailure { endpoint: redact_endpoint(endpoint), error: msg })
+            }
+        }
+        offset = offset + 1u64
+    }
+    fail endpoint_pool_error(operation, move failures)
+}
+
+fn build_request_url(endpoint: str, path: str, params: Vec<(str, str)>) -> (ParsedUrl, Option<str>, str) fails { AppError } {
+    let base = parse_url(endpoint)?
+    let auth = extract_basic_authorization(base)
+    let allowed_origin = base.origin()
+    let resolved = resolve_url(base, path)?
+    let query_str = if params.is_empty() {
+        resolved.query.clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        let i: u64 = 0u64
+        for p in params {
+            if i > 0u64 {
+                out.push_byte(38u8)
+            }
+            out.push_str(url_encode_component(p.0))
+            out.push_byte(61u8)
+            out.push_str(url_encode_component(p.1))
+            i = i + 1u64
+        }
+        try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    let clean_url = ParsedUrl {
+        scheme: resolved.scheme,
+        username: "",
+        password: "",
+        has_at: false,
+        host: resolved.host,
+        port: resolved.port,
+        path: resolved.path,
+        query: query_str,
+        fragment: "",
+    }
+    (clean_url, auth, allowed_origin)
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+fn format_client_error(err: http.ClientError, timeout_ms: u64) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => "request timed out after ${timeout_ms} ms",
+            http.RequestError.Cancelled => "request cancelled",
+            http.RequestError.Dns { host, detail } => "DNS lookup failed for ${host}: ${detail}",
+            http.RequestError.Connect { detail } => "connection failed: ${detail}",
+            http.RequestError.Tls { detail, .. } => "TLS error: ${detail}",
+            http.RequestError.Insecure => "cleartext HTTP refused",
+            http.RequestError.InvalidUrl { detail } => "invalid URL: ${detail}",
+            http.RequestError.Transport { detail } => "transport error: ${detail}",
+            http.RequestError.BodyRead { detail } => "body read error: ${detail}",
+            _ => "request failed",
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { max, .. } => "response body exceeds the ${max}-byte limit",
+            http.ResponseError.Status => "HTTP ${status}",
+            http.ResponseError.Decode { detail } => "decode error: ${detail}",
+            http.ResponseError.Malformed { detail } => "malformed response: ${detail}",
+        },
+    }
+}
+
+fn fetch_json_bytes(
+    endpoint: str,
+    path: str,
+    params: Vec<(str, str)>,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { AppError } {
+    let (current_url, auth, allowed_origin) = build_request_url(endpoint, path, params)?
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+
+    let redirects: u64 = 0u64
+    loop {
+        let target_str = current_url.to_string_with_creds(false)
+        let req = http.ClientRequest.get(target_str)
+            .with_timeout(timeout)
+            .with_max_response_bytes(MAX_RESPONSE_BYTES)
+        req = try { req.with_header("accept", "application/json")? } catch { _ => fail app_error("invalid accept header") }
+        req = try { req.with_header("user-agent", USER_AGENT)? } catch { _ => fail app_error("invalid user-agent header") }
+        if auth is .Some(auth_val) {
+            req = try { req.with_header("authorization", auth_val)? } catch { _ => fail app_error("invalid authorization header") }
+        }
+
+        let resp = try { http.Client.execute(req)? } catch {
+            e => fail app_error(format_client_error(e, timeout_ms))
+        }
+
+        if is_redirect_status(resp.status) {
+            let location_opt = resp.headers.get("location")
+            let location = match location_opt {
+                .Some(l) if !l.trim().is_empty() => l,
+                _ => fail app_error("HTTP ${resp.status} redirect did not include a Location header"),
+            }
+            if redirects >= MAX_REDIRECTS {
+                fail app_error("endpoint exceeded the ${MAX_REDIRECTS}-redirect limit")
+            }
+            let redirected = try { resolve_url(current_url, location)? } catch {
+                _ => fail app_error("endpoint returned an invalid redirect Location")
+            }
+            if redirected.scheme != "http" && redirected.scheme != "https" {
+                fail app_error("endpoint attempted a cross-origin redirect")
+            }
+            if redirected.origin() != allowed_origin {
+                fail app_error("endpoint attempted a cross-origin redirect")
+            }
+            if !redirected.username.is_empty() || !redirected.password.is_empty() || redirected.has_at {
+                fail app_error("endpoint attempted a credential-bearing redirect")
+            }
+            current_url = move redirected
+            redirects = redirects + 1u64
+            continue
+        }
+
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail app_error("HTTP ${resp.status}")
+        }
+
+        if resp.headers.get("content-length") is .Some(cl_raw) {
+            let cl_trimmed = cl_raw.trim()
+            if is_all_ascii_digits(cl_trimmed) {
+                let declared = try { std.num.parse_u64(cl_trimmed)? } catch { _ => MAX_RESPONSE_BYTES + 1u64 }
+                if declared > MAX_RESPONSE_BYTES {
+                    fail app_error("response body exceeds the ${MAX_RESPONSE_BYTES}-byte limit")
+                }
+            }
+        }
+        if resp.body.len() > MAX_RESPONSE_BYTES {
+            fail app_error("response body exceeds the ${MAX_RESPONSE_BYTES}-byte limit")
+        }
+
+        let content_type = match resp.headers.get("content-type") {
+            .Some(ct) => bounded_sanitized_single_line(ct, MAX_STATUS_LENGTH),
+            .None => "",
+        }
+        // Validate JSON syntax cleanly and provide helpful content-type error when non-JSON
+        let probe_cur = std.json.Cursor.new(resp.body.view_of())
+        let valid_json = try {
+            let _ = probe_cur.kind()?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !valid_json {
+            if !ascii_lower(content_type).contains("json") {
+                let ct_disp = if content_type.is_empty() { "an unknown content type" } else { content_type }
+                fail app_error("expected JSON but received ${ct_disp}")
+            }
+            fail app_error("endpoint returned invalid JSON")
+        }
+        return resp.body
+    }
+}
+
+pub fn parse_search_payload(payload_bytes: [u8]) -> Vec<TorrentSummary> fails { AppError } {
+    let cur = std.json.Cursor.new(payload_bytes)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail app_error("endpoint returned invalid JSON")
+    }
+    if kind != std.json.Kind.Array {
+        fail app_error("search response is not an array")
+    }
+
+    let results: Vec<TorrentSummary> = []
+    let count: u64 = 0u64
+    let iter = cur
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => fail app_error("endpoint returned invalid JSON")
+        }
+        let elem = match elem_opt {
+            .None => break,
+            .Some(e) => e,
+        }
+        count = count + 1u64
+        if count > MAX_SEARCH_RESULTS {
+            fail app_error("search response exceeds the ${MAX_SEARCH_RESULTS}-result limit")
+        }
+        if parse_summary_cursor(elem) is .Some(t) {
+            if t.id != "0" {
+                results.push(move t)
+            }
+        }
+    }
+    results
+}
+
+pub fn parse_details_payload(payload_bytes: [u8]) -> TorrentDetails fails { AppError } {
+    let cur = std.json.Cursor.new(payload_bytes)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail app_error("endpoint returned invalid JSON")
+    }
+    if kind != std.json.Kind.Object {
+        fail app_error("details response is not a valid torrent object")
+    }
+    let summary = match parse_summary_cursor(cur) {
+        .Some(s) => s,
+        .None => fail app_error("details response is not a valid torrent object"),
+    }
+    let descr = ""
+    let language: Option<u64> = .None
+    let text_language: Option<u64> = .None
+
+    let iter = cur
+    loop {
+        let f_opt = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => break
+        }
+        let f = match f_opt {
+            .None => break,
+            .Some(fld) => fld,
+        }
+        let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        if key == "descr" {
+            descr = bounded_remote_cursor(f.value, MAX_DESCRIPTION_LENGTH, true, true)
+        } else if key == "language" {
+            let v = cursor_non_neg_u64(f.value)
+            if v > 0u64 {
+                language = .Some(v)
+            }
+        } else if key == "textlanguage" {
+            let v = cursor_non_neg_u64(f.value)
+            if v > 0u64 {
+                text_language = .Some(v)
+            }
+        }
+    }
+
+    TorrentDetails {
+        summary,
+        description: descr,
+        language,
+        text_language,
+    }
+}
+
+fn cursor_string_or_number(c: std.json.Cursor) -> Option<str> {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        std.json.Kind.Str => try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None },
+        std.json.Kind.Number => try {
+            let b = c.raw()?
+            .Some(std.text.from_utf8_slice(b)?)
+        } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+fn identity_string_cursor(c: std.json.Cursor, max_len: u64) -> str {
+    match cursor_string_or_number(c) {
+        .Some(s) => if s.len() <= max_len { s } else { "" },
+        .None => "",
+    }
+}
+
+fn bounded_remote_cursor(c: std.json.Cursor, max_chars: u64, multiline: bool, entities: bool) -> str {
+    let raw = match cursor_string_or_number(c) {
+        .Some(s) => s,
+        .None => return "",
+    }
+    let sliced = truncate_chars(raw, max_chars)
+    let decoded = if entities { decode_html_entities(sliced) } else { sliced }
+    let sanitized = if multiline { sanitize_multiline(decoded) } else { sanitize_single_line(decoded) }
+    truncate_chars(sanitized, max_chars)
+}
+
+fn bounded_sanitized_single_line(value: str, max_chars: u64) -> str {
+    let sliced = truncate_chars(value, max_chars)
+    truncate_chars(sanitize_single_line(sliced), max_chars)
+}
+
+fn cursor_integer_i64(c: std.json.Cursor) -> Option<i64> {
+    let raw = match cursor_string_or_number(c) {
+        .Some(s) => s.trim(),
+        .None => return .None,
+    }
+    if raw.is_empty() || raw.len() > 64u64 {
+        return .None
+    }
+    // Strict integer (optional leading '-', then digits)
+    let start: u64 = if raw.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if start >= raw.len() {
+        return .None
+    }
+    let rest: view str = raw[start..raw.len()]
+    if !is_all_ascii_digits(rest.to_owned()) {
+        return .None
+    }
+    try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
+}
+
+fn cursor_non_neg_u64(c: std.json.Cursor) -> u64 {
+    match cursor_integer_i64(c) {
+        .Some(n) => {
+            if n >= 0i64 && n.to_u64() <= MAX_SAFE_INTEGER {
+                n.to_u64()
+            } else {
+                0u64
+            }
+        }
+        .None => 0u64,
+    }
+}
+
+fn parse_summary_cursor(cur: std.json.Cursor) -> Option<TorrentSummary> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Object {
+        return .None
+    }
+
+    let id = ""
+    let info_hash = ""
+    let added_opt: Option<i64> = .None
+    let name = ""
+    let leechers: u64 = 0u64
+    let seeders: u64 = 0u64
+    let size: u64 = 0u64
+    let file_count: u64 = 0u64
+    let username = ""
+    let status = ""
+    let category: u64 = 0u64
+    let imdb_id: Option<str> = .None
+
+    let iter = cur
+    loop {
+        let f_opt = try { iter.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let f = match f_opt {
+            .None => break,
+            .Some(fld) => fld,
+        }
+        let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => return .None }
+        if key == "id" {
+            id = identity_string_cursor(f.value, MAX_TORRENT_ID_LENGTH)
+        } else if key == "info_hash" {
+            info_hash = ascii_upper(identity_string_cursor(f.value, 40u64))
+        } else if key == "added" {
+            added_opt = cursor_integer_i64(f.value)
+        } else if key == "name" {
+            name = bounded_remote_cursor(f.value, MAX_NAME_LENGTH, false, true)
+        } else if key == "leechers" {
+            leechers = cursor_non_neg_u64(f.value)
+        } else if key == "seeders" {
+            seeders = cursor_non_neg_u64(f.value)
+        } else if key == "size" {
+            size = cursor_non_neg_u64(f.value)
+        } else if key == "num_files" {
+            file_count = cursor_non_neg_u64(f.value)
+        } else if key == "username" {
+            username = bounded_remote_cursor(f.value, MAX_USERNAME_LENGTH, false, true)
+        } else if key == "status" {
+            status = bounded_remote_cursor(f.value, MAX_STATUS_LENGTH, false, false)
+        } else if key == "category" {
+            category = cursor_non_neg_u64(f.value)
+        } else if key == "imdb" {
+            let v = bounded_remote_cursor(f.value, MAX_IMDB_ID_LENGTH, false, false)
+            if !v.is_empty() {
+                imdb_id = .Some(v)
+            }
+        }
+    }
+
+    let added_secs = match added_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !is_torrent_id(id)
+        || !is_valid_info_hash(info_hash)
+        || added_secs < MIN_TORRENT_TIMESTAMP_SECONDS
+        || added_secs > MAX_TORRENT_TIMESTAMP_SECONDS
+        || name.is_empty()
+    {
+        return .None
+    }
+
+    .Some(TorrentSummary {
+        id,
+        name,
+        info_hash,
+        leechers,
+        seeders,
+        size,
+        file_count,
+        username,
+        added_ms: added_secs * 1_000i64,
+        status,
+        category,
+        imdb_id,
+    })
+}

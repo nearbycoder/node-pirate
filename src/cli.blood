@@ -1,0 +1,1233 @@
+namespace node_pirate;
+
+pub struct GlobalCliOptions {
+    pub endpoints: Vec<str> = [],
+    pub config_path: Option<str> = .None,
+    pub timeout_raw: Option<str> = .None,
+    pub fastest: bool = false,
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } {
+    write_stdout("${s}\n")
+}
+
+fn println_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn use_ansi_color() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() {
+        return false
+    }
+    true
+}
+
+fn paint(text: str, code: str, color: bool) -> str {
+    if !color { return text.clone() }
+    "\u{1b}[${code}m${text}\u{1b}[0m"
+}
+
+fn stdout_columns() -> u64 needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("COLUMNS") is .Some(raw) {
+        let t = raw.trim()
+        if is_all_ascii_digits(t) {
+            let n = try { std.num.parse_u64(t)? } catch { _ => 120u64 }
+            if n >= 40u64 && n <= 400u64 {
+                return n
+            }
+        }
+    }
+    120u64
+}
+
+pub fn has_option_before_terminator(args: Vec<str>, option: str) -> bool {
+    for a in args {
+        if a == "--" {
+            return false
+        }
+        if a == option {
+            return true
+        }
+    }
+    false
+}
+
+fn json_error_mode(args: Vec<str>) -> bool {
+    has_option_before_terminator(args, "--json") || has_option_before_terminator(args, "--jsonl")
+}
+
+fn is_interactive_terminal() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32)
+}
+
+fn require_interactive_terminal() needs { std.sys.Stdio } fails { AppError } {
+    if is_interactive_terminal() {
+        return
+    }
+    fail app_error("The TUI requires an interactive terminal. Use `node-pirate search`, `node-pirate top`, or another command for piped and scripted use.")
+}
+
+fn parse_positive_int(value: str, label: str) -> u64 fails { AppError } {
+    if !is_all_ascii_digits(value) {
+        fail app_error("${label} must be a positive integer.")
+    }
+    let n = try { std.num.parse_u64(value)? } catch { _ => fail app_error("${label} must be a positive integer.") }
+    if n == 0u64 || n > MAX_SAFE_INTEGER {
+        fail app_error("${label} must be a positive integer.")
+    }
+    n
+}
+
+fn parse_non_neg_int(value: str, label: str) -> u64 fails { AppError } {
+    if !is_all_ascii_digits(value) {
+        fail app_error("${label} must be zero or a positive integer.")
+    }
+    let n = try { std.num.parse_u64(value)? } catch { _ => fail app_error("${label} must be zero or a positive integer.") }
+    if n > MAX_SAFE_INTEGER {
+        fail app_error("${label} must be zero or a positive integer.")
+    }
+    n
+}
+
+fn resolve_config(globals: GlobalCliOptions) -> ResolvedConfig needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let cfg = load_config(globals.endpoints, globals.config_path)?
+    match globals.timeout_raw {
+        .None => cfg,
+        .Some(raw) => ResolvedConfig {
+            endpoints: cfg.endpoints,
+            request_timeout_ms: parse_positive_int(raw, "timeout")?,
+            config_path: cfg.config_path,
+            endpoint_source: cfg.endpoint_source,
+            timeout_source: ConfigSource.Cli,
+        },
+    }
+}
+
+fn create_client(globals: GlobalCliOptions) -> ApiBayClient needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError } {
+    let cfg = resolve_config(globals)?
+    let client = ApiBayClient.new(cfg.endpoints, cfg.request_timeout_ms)?
+    if globals.fastest && client.endpoints.len() > 1u64 {
+        let _ = client.select_fastest()
+    }
+    client
+}
+
+fn root_help_text() -> str {
+    r#"Usage: node-pirate [options] [command]
+
+Search API Bay with automatic proxy failover in a fast native Blood CLI & TUI.
+
+Options:
+  -V, --version                output the version number
+  -e, --endpoint <url>         API Bay-compatible endpoint; repeat to configure failover
+  --config <path>              path to config JSON
+  --timeout <milliseconds>     per-endpoint request timeout
+  --fastest                    benchmark configured proxies and pin the fastest healthy mirror
+  -h, --help                   display help for command
+
+Commands:
+  tui [options] [query...]     open the interactive Blood TUI interface
+  search [options] [query...]  search without opening the interactive interface
+  top [options] [period]       show daily, weekly, or full category rankings
+  filter [options] [file]      filter saved search JSON without making network requests
+  details [options] <id>       show details for a Pirate Bay torrent ID or URL
+  magnet [options] <id>        print a magnet URI for a Pirate Bay torrent ID or URL
+  imdb [options] <id>          print a direct IMDb title URL or title-search URL
+  download [options] [id]      legacy alias that prints a torrent's magnet URI
+  endpoints [options]          check and benchmark all configured API proxy endpoints
+  categories [options]         list named category filters and their Pirate Bay IDs
+  config [options] [init]      show resolved configuration or create a starter config
+  completion [shell]           print shell completion setup for bash, zsh, or fish
+
+Examples:
+  node-pirate
+  node-pirate search "ubuntu linux" --category applications
+  node-pirate top 24h --category movies
+  node-pirate endpoints --strict --sort latency
+  node-pirate completion bash
+
+Environment:
+  NODE_PIRATE_ENDPOINTS   Comma-separated API endpoint pool
+  NODE_PIRATE_TIMEOUT_MS  Per-endpoint timeout in milliseconds
+  NODE_PIRATE_CONFIG      Alternate JSON config path"#
+}
+
+fn command_help_text(cmd: str) -> str {
+    if cmd == "search" {
+        return r#"Usage: node-pirate search [options] [query...]
+
+Search without opening the interactive interface.
+
+Options:
+  -t, --title <query>           legacy alias for the search query
+  -c, --category <category>     category name, ID, or comma-separated list (default: "all")
+  -s, --sort <order>            category, seeders, leechers, date, size, or name (default: "seeders")
+  -r, --reverse                 reverse the selected sort's default direction
+  --direction <asc|desc>        explicit sort direction (conflicts with --reverse)
+  -o, --order <s|l>             legacy sort alias: s or l
+  -l, --limit <number>          maximum results; 0 returns all available (default: "50")
+  --offset <number>             skip this many matching results before --limit (default: "0")
+  --json                        emit machine-readable JSON
+  --jsonl                       emit one JSON result per line
+  --format <csv|tsv>            export csv or tsv with headers and byte sizes
+  --count                       print the number of matches before offset and limit
+  --ids                         print only one torrent ID per line
+  --magnets                     print only one magnet URI per line
+  --magnet                      include magnet links in the output
+  --no-trackers                 omit tracker URLs from generated magnets
+  --columns <names>             table columns in order, e.g. id,name,seeders,size,uploader
+  --wide                        show full table values without truncation
+  --strict                      exit with status 3 if any result feed is unavailable
+  --fail-empty                  exit with status 2 when no results match
+
+Filters:
+  --exclude-category <cat>      hide category names or IDs, separated by commas
+  --include <text>              require literal title text (repeatable)
+  --include-any <text>          require any of these title terms (repeatable)
+  --exclude <text>              hide titles containing text (repeatable)
+  --min-seeders <number>        minimum seeders
+  --min-files / --max-files <n> inclusive file-count bounds
+  --min-size / --max-size <sz>  inclusive size bounds (e.g. 500MB, 2GiB)
+  --uploader <name>             exact uploader name (case-insensitive)
+  --exclude-uploader <name>     hide exact uploader name (repeatable)
+  --trusted                     only trusted or VIP uploaders
+  --max-age <duration>          maximum upload age, e.g. 12h, 7d, or 2w
+  --after / --before <date>     inclusive YYYY-MM-DD UTC date bounds"#
+    }
+    if cmd == "top" {
+        return r#"Usage: node-pirate top [options] [period]
+
+Show daily (day/24h), weekly (week/7d), or full (all) category rankings.
+Supports all sorting, filtering, pagination, and export options from `search` (default --limit 0)."#
+    }
+    if cmd == "filter" {
+        return r#"Usage: node-pirate filter [options] [file]
+
+Filter saved search JSON (file path or `-` for stdin) without making network requests.
+Supports all sorting, filtering, pagination, and export options from `search`."#
+    }
+    if cmd == "tui" {
+        return r#"Usage: node-pirate tui [options] [query...]
+
+Open the interactive Blood TUI interface.
+
+Options:
+  --view <view>           initial view: all, day/24h, week/7d, or search
+  -c, --category <cat>    initial category name, ID, or comma-separated list (default: "all")
+  -s, --sort <order>      initial sort column (default: "seeders")
+  -r, --reverse           reverse the selected sort's default direction
+  --direction <asc|desc>  explicit initial sort direction
+  Plus all result filter options (--trusted, --min-seeders, --exclude, etc.)"#
+    }
+    if cmd == "endpoints" {
+        return r#"Usage: node-pirate endpoints [options]
+
+Check and benchmark all configured API Bay proxy endpoints.
+
+Options:
+  --json               emit machine-readable JSON
+  --strict             exit unsuccessfully when any configured endpoint fails
+  --sort <latency|default>  order output by fastest latency or config order"#
+    }
+    if cmd == "details" {
+        return "Usage: node-pirate details [--json] [--magnet] [--no-trackers] <id-or-url>"
+    }
+    if cmd == "magnet" {
+        return "Usage: node-pirate magnet [--no-trackers] <id-or-url>"
+    }
+    if cmd == "imdb" {
+        return "Usage: node-pirate imdb [--search] <id-or-url>"
+    }
+    if cmd == "download" {
+        return "Usage: node-pirate download [--no-trackers] [--id <id>] [id-or-url]"
+    }
+    if cmd == "categories" {
+        return "Usage: node-pirate categories [--json]"
+    }
+    if cmd == "config" {
+        return "Usage: node-pirate config [--json] | node-pirate config init [--json]"
+    }
+    if cmd == "completion" {
+        return "Usage: node-pirate completion [bash|zsh|fish]"
+    }
+    root_help_text()
+}
+
+fn split_inline_flag(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") || !arg.contains("=") {
+        return (arg.clone(), .None)
+    }
+    let eq = try { arg.find("=")? } catch { std.NotFound { .. } => return (arg.clone(), .None) }
+    let k: view str = arg[0u64..eq]
+    let v: view str = arg[eq + 1u64..arg.len()]
+    (k.to_owned(), .Some(v.to_owned()))
+}
+
+fn consume_opt_value(args: Vec<str>, mut idx: u64, flag: str, inline_val: Option<str>) -> (str, u64) fails { AppError } {
+    if inline_val is .Some(v) {
+        return (v.clone(), idx)
+    }
+    if idx + 1u64 >= args.len() {
+        fail cli_error("option '${flag}' argument missing", "cli.optionMissingArgument")
+    }
+    (args[idx + 1u64].clone(), idx + 1u64)
+}
+
+fn parse_global_prefix(args: Vec<str>) -> (GlobalCliOptions, Option<str>, Vec<str>, bool, bool) fails { AppError } {
+    let globals = GlobalCliOptions {}
+    let cmd: Option<str> = .None
+    let rest: Vec<str> = []
+    let show_help = false
+    let show_version = false
+
+    let i: u64 = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let raw = args[i]
+        if after_dd {
+            rest.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        if raw == "--" {
+            if cmd.is_some() {
+                rest.push("--")
+                after_dd = true
+            } else {
+                after_dd = true
+            }
+            i = i + 1u64
+            continue
+        }
+        let (flag, inline_v) = split_inline_flag(raw)
+        if flag == "-e" || flag == "--endpoint" {
+            let (val, next_i) = consume_opt_value(args, mut i, flag, inline_v)?
+            globals.endpoints.push(val)
+            i = next_i + 1u64
+            continue
+        }
+        if flag == "--config" {
+            let (val, next_i) = consume_opt_value(args, mut i, flag, inline_v)?
+            globals.config_path = .Some(val)
+            i = next_i + 1u64
+            continue
+        }
+        if flag == "--timeout" {
+            let (val, next_i) = consume_opt_value(args, mut i, flag, inline_v)?
+            globals.timeout_raw = .Some(val)
+            i = next_i + 1u64
+            continue
+        }
+        if flag == "--fastest" {
+            globals.fastest = true
+            i = i + 1u64
+            continue
+        }
+        if cmd.is_none() {
+            if flag == "-h" || flag == "--help" {
+                show_help = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "-V" || flag == "--version" {
+                show_version = true
+                i = i + 1u64
+                continue
+            }
+            if raw.starts_with("-") {
+                fail cli_error("unknown option '${raw}'", "cli.unknownOption")
+            }
+            cmd = .Some(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        rest.push(raw.clone())
+        i = i + 1u64
+    }
+    (globals, cmd, rest, show_help, show_version)
+}
+
+pub struct QueryCmdOpts {
+    pub positionals: Vec<str> = [],
+    pub title: Option<str> = .None,
+    pub category: str = "all",
+    pub sort: str = "seeders",
+    pub sort_explicit: bool = false,
+    pub order: Option<str> = .None,
+    pub reverse: bool = false,
+    pub direction: Option<str> = .None,
+    pub limit: Option<str> = .None,
+    pub offset: str = "0",
+    pub view: Option<str> = .None,
+    pub json: bool = false,
+    pub jsonl: bool = false,
+    pub format: Option<str> = .None,
+    pub count: bool = false,
+    pub ids: bool = false,
+    pub magnets: bool = false,
+    pub magnet: bool = false,
+    pub no_trackers: bool = false,
+    pub columns: Option<str> = .None,
+    pub wide: bool = false,
+    pub strict: bool = false,
+    pub fail_empty: bool = false,
+    pub help: bool = false,
+    pub filters: FilterOptions = FilterOptions {},
+}
+
+fn parse_query_cmd_opts(args: Vec<str>, mode: str) -> QueryCmdOpts fails { AppError } {
+    let o = QueryCmdOpts {}
+    let i: u64 = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let raw = args[i]
+        if after_dd {
+            o.positionals.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        if raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !raw.starts_with("-") || raw == "-" {
+            o.positionals.push(raw.clone())
+            i = i + 1u64
+            continue
+        }
+        let (flag, inline_v) = split_inline_flag(raw)
+        if flag == "-h" || flag == "--help" { o.help = true; i = i + 1u64; continue }
+        if flag == "-c" || flag == "--category" {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.category = v; i = ni + 1u64; continue
+        }
+        if flag == "-s" || flag == "--sort" {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.sort = v; o.sort_explicit = true; i = ni + 1u64; continue
+        }
+        if flag == "-r" || flag == "--reverse" { o.reverse = true; i = i + 1u64; continue }
+        if flag == "--direction" {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.direction = .Some(v); i = ni + 1u64; continue
+        }
+        if mode == "search" && (flag == "-t" || flag == "--title") {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.title = .Some(v); i = ni + 1u64; continue
+        }
+        if mode == "search" && (flag == "-o" || flag == "--order") {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.order = .Some(v); i = ni + 1u64; continue
+        }
+        if mode == "tui" && flag == "--view" {
+            let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.view = .Some(v); i = ni + 1u64; continue
+        }
+        // Result filters (shared by tui, search, top, filter)
+        if flag == "--exclude-category" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.exclude_category = .Some(v); i = ni + 1u64; continue }
+        if flag == "--include-any" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.include_any.push(v); i = ni + 1u64; continue }
+        if flag == "--include" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.include.push(v); i = ni + 1u64; continue }
+        if flag == "--exclude" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.exclude.push(v); i = ni + 1u64; continue }
+        if flag == "--min-seeders" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.min_seeders = .Some(v); i = ni + 1u64; continue }
+        if flag == "--min-files" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.min_files = .Some(v); i = ni + 1u64; continue }
+        if flag == "--max-files" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.max_files = .Some(v); i = ni + 1u64; continue }
+        if flag == "--min-size" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.min_size = .Some(v); i = ni + 1u64; continue }
+        if flag == "--max-size" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.max_size = .Some(v); i = ni + 1u64; continue }
+        if flag == "--exclude-uploader" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.exclude_uploader.push(v); i = ni + 1u64; continue }
+        if flag == "--uploader" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.uploader = .Some(v); i = ni + 1u64; continue }
+        if flag == "--trusted" { o.filters.trusted = true; i = i + 1u64; continue }
+        if flag == "--max-age" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.max_age = .Some(v); i = ni + 1u64; continue }
+        if flag == "--after" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.after = .Some(v); i = ni + 1u64; continue }
+        if flag == "--before" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.filters.before = .Some(v); i = ni + 1u64; continue }
+
+        if mode != "tui" {
+            if flag == "-l" || flag == "--limit" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.limit = .Some(v); i = ni + 1u64; continue }
+            if flag == "--offset" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.offset = v; i = ni + 1u64; continue }
+            if flag == "--json" { o.json = true; i = i + 1u64; continue }
+            if flag == "--jsonl" { o.jsonl = true; i = i + 1u64; continue }
+            if flag == "--format" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.format = .Some(v); i = ni + 1u64; continue }
+            if flag == "--count" { o.count = true; i = i + 1u64; continue }
+            if flag == "--ids" { o.ids = true; i = i + 1u64; continue }
+            if flag == "--magnets" { o.magnets = true; i = i + 1u64; continue }
+            if flag == "--magnet" { o.magnet = true; i = i + 1u64; continue }
+            if flag == "--no-trackers" { o.no_trackers = true; i = i + 1u64; continue }
+            if flag == "--columns" { let (v, ni) = consume_opt_value(args, mut i, flag, inline_v)?; o.columns = .Some(v); i = ni + 1u64; continue }
+            if flag == "--wide" { o.wide = true; i = i + 1u64; continue }
+            if flag == "--strict" { o.strict = true; i = i + 1u64; continue }
+            if flag == "--fail-empty" { o.fail_empty = true; i = i + 1u64; continue }
+        }
+        fail cli_error("unknown option '${raw}'", "cli.unknownOption")
+    }
+    o
+}
+
+fn validate_output_conflicts(o: QueryCmdOpts) fails { AppError } {
+    if o.direction.is_some() && o.reverse {
+        fail cli_error("error: option '--direction <direction>' cannot be used with option '-r, --reverse'", "cli.conflictingOption")
+    }
+    if o.direction is .Some(d) {
+        let dl = ascii_lower(d.trim())
+        if dl != "asc" && dl != "desc" {
+            fail cli_error("option '--direction <direction>' argument '${d}' is invalid. Allowed choices are asc, desc.", "cli.invalidArgument")
+        }
+    }
+    if o.format is .Some(f) {
+        let fl = ascii_lower(f.trim())
+        if fl != "csv" && fl != "tsv" {
+            fail cli_error("option '--format <format>' argument '${f}' is invalid. Allowed choices are csv, tsv.", "cli.invalidArgument")
+        }
+    }
+    let has_export = o.json || o.jsonl || o.format.is_some() || o.ids || o.magnets || o.count
+    if o.wide && has_export {
+        fail cli_error("option '--wide' cannot be combined with machine export modes.", "cli.conflictingOption")
+    }
+    if o.columns.is_some() && (has_export || o.magnet) {
+        fail cli_error("option '--columns' cannot be combined with export modes or --magnet.", "cli.conflictingOption")
+    }
+    if o.jsonl && (o.json || o.format.is_some() || o.ids || o.magnets || o.count) {
+        fail cli_error("option '--jsonl' cannot be combined with other output modes.", "cli.conflictingOption")
+    }
+    if o.format.is_some() && (o.json || o.ids || o.magnets || o.count) {
+        fail cli_error("option '--format' cannot be combined with --json, --ids, --magnets, or --count.", "cli.conflictingOption")
+    }
+    if o.count && (o.json || o.magnet || o.ids || o.magnets) {
+        fail cli_error("option '--count' cannot be combined with other output modes.", "cli.conflictingOption")
+    }
+    if o.ids && (o.json || o.magnet || o.magnets) {
+        fail cli_error("option '--ids' cannot be combined with --json, --magnet, or --magnets.", "cli.conflictingOption")
+    }
+    if o.magnets && (o.json || o.magnet || o.ids) {
+        fail cli_error("option '--magnets' cannot be combined with --json, --magnet, or --ids.", "cli.conflictingOption")
+    }
+}
+
+fn resolve_direction_reverse(sort: SortOrder, direction_opt: Option<str>, reverse_flag: bool) -> bool {
+    match direction_opt {
+        .Some(d) => {
+            let dir = if ascii_lower(d.trim()) == "asc" { SortDirection.Asc } else { SortDirection.Desc }
+            reverse_for_sort_direction(sort, dir)
+        }
+        .None => reverse_flag,
+    }
+}
+
+fn parse_tui_view(value: str) -> TuiView fails { AppError } {
+    let lower = ascii_lower(value.trim())
+    if lower == "search" {
+        return TuiView.Search
+    }
+    if lower == "all" {
+        return TuiView.All
+    }
+    if lower == "day" || lower == "24h" {
+        return TuiView.Day
+    }
+    if lower == "week" || lower == "7d" {
+        return TuiView.Week
+    }
+    fail cli_error("option '--view <view>' argument '${value}' is invalid. Allowed choices are all, day, 24h, week, 7d, search.", "cli.invalidArgument")
+}
+
+fn join_query_words(words: Vec<str>) -> Option<str> {
+    if words.is_empty() {
+        return .None
+    }
+    let joined = collapse_whitespace(std.text.join(words, " "))
+    if joined.is_empty() { .None } else { .Some(joined) }
+}
+
+fn resolve_search_query(explicit_opt: Option<str>) -> Option<str> needs { std.sys.Stdio } {
+    if explicit_opt is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    if std.sys.Stdio.is_tty(0i32) {
+        return .None
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut bytes)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 || bytes.len() > 65_536u64 {
+            break
+        }
+    }
+    let raw = try { bytes.to_str()? } catch { std.Malformed { .. } => "" }
+    let piped = collapse_whitespace(raw)
+    if piped.is_empty() { .None } else { .Some(piped) }
+}
+
+fn result_count_label(response: SearchResponse) -> str {
+    let shown = response.results.len()
+    let avail = response.available_results
+    if response.offset > 0u64 && shown > 0u64 {
+        return "results ${response.offset + 1u64}–${response.offset + shown} of ${avail}"
+    }
+    if shown < avail {
+        return "${shown} of ${avail} results shown"
+    }
+    let word = if shown == 1u64 { "result" } else { "results" }
+    "${shown} ${word}"
+}
+
+fn print_partial_warning(response: SearchResponse) needs { std.sys.Stdio } {
+    if !response.partial {
+        return
+    }
+    let count = if response.failed_sources > 0u64 { response.failed_sources } else { 1u64 }
+    let suffix = if count == 1u64 { " was" } else { "s were" }
+    println_err("Warning: partial results; ${count} source${suffix} unavailable.\n")
+}
+
+fn print_filter_summary(response: SearchResponse) needs { std.sys.Stdio } {
+    if response.has_unfiltered {
+        let removed = if response.unfiltered_results >= response.available_results {
+            response.unfiltered_results - response.available_results
+        } else {
+            0u64
+        }
+        println_out("\n${removed} filtered out of ${response.unfiltered_results} fetched results.")
+    }
+    if response.results.len() < response.available_results {
+        println_out("Use --limit 0 --offset 0 to show all matching results.")
+    }
+}
+
+fn print_torrent_table(
+    torrents: Vec<TorrentSummary>,
+    sort: SortOrder,
+    include_magnet: bool,
+    reversed: bool,
+    columns_opt: Option<Vec<TableColumn>>,
+    wide: bool,
+    trackers: Option<Vec<str>>,
+) needs { std.sys.Stdio, std.sys.Env } fails { AppError } {
+    if torrents.is_empty() {
+        return
+    }
+    let cols_width = stdout_columns()
+    let color = use_ansi_color()
+    if columns_opt.is_some() || wide {
+        let cols: Vec<TableColumn> = match columns_opt {
+            .Some(c) => c,
+            .None => [TableColumn.Id, TableColumn.Category, TableColumn.Name, TableColumn.Seeders, TableColumn.Leechers, TableColumn.Size, TableColumn.Date],
+        }
+        println_out(custom_table(torrents, cols, cols_width, wide))
+        if include_magnet {
+            for t in torrents {
+                println_out(create_magnet_uri_for(t, trackers)?)
+            }
+        }
+        return
+    }
+    let width = if cols_width > 36u64 { cols_width - 12u64 } else { 24u64 }
+    let hdr = "${pad_left("ID", 9u64)}  ${format_result_header(width, sort, reversed)}"
+    println_out(paint(hdr, "1;36", color))
+    println_out(paint("${repeat_str("─", 9u64)}  ${repeat_str("─", width)}", "2", color))
+    for t in torrents {
+        let id_str = pad_left(sanitize_single_line(t.id), 9u64)
+        println_out("${paint(id_str, "2", color)}  ${format_result_line(t, width)}")
+        if include_magnet {
+            let mag = create_magnet_uri_for(t, trackers)?
+            println_out("${repeat_str(" ", 11u64)}${paint(mag, "36", color)}")
+        }
+    }
+}
+
+fn print_plain_results(
+    response: SearchResponse,
+    o: QueryCmdOpts,
+    trackers: Option<Vec<str>>,
+) -> bool needs { std.sys.Stdio } fails { AppError } {
+    if !o.ids && !o.magnets && !o.count && o.format.is_none() && !o.jsonl {
+        return false
+    }
+    print_partial_warning(response)
+    if o.jsonl {
+        for t in response.results {
+            println_out(json_torrent_line(t, o.magnet, trackers))
+        }
+        return true
+    }
+    if o.format is .Some(fmt_raw) {
+        let fmt = if ascii_lower(fmt_raw.trim()) == "tsv" { ExportFormat.Tsv } else { ExportFormat.Csv }
+        println_out(delimited_results(response.results, fmt, o.magnet, trackers)?)
+        return true
+    }
+    if o.count {
+        println_out("${response.available_results}")
+        return true
+    }
+    for t in response.results {
+        if o.ids {
+            println_out(t.id)
+        } else {
+            println_out(create_magnet_uri_for(t, trackers)?)
+        }
+    }
+    true
+}
+
+fn latency_bar(ms: u64) -> str {
+    if ms < 150u64 { "█████" }
+    else if ms < 350u64 { "████░" }
+    else if ms < 700u64 { "███░░" }
+    else if ms < 1500u64 { "██░░░" }
+    else { "█░░░░" }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let want_json_err = json_error_mode(args)
+    try {
+        dispatch_cli(args)?
+    } catch {
+        err => {
+            let code: u8 = match err {
+                AppError.Cli { exit_code, .. } => exit_code,
+                _ => 1u8,
+            }
+            if want_json_err {
+                println_err(json_error_output(err))
+            } else {
+                println_err("node-pirate: ${sanitize_single_line(err.message())}")
+            }
+            code
+        }
+    }
+}
+
+fn dispatch_cli(args: Vec<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { AppError } {
+    let (globals, cmd_opt, rest, show_help, show_version) = parse_global_prefix(args)?
+    if show_version {
+        println_out(VERSION)
+        return 0u8
+    }
+    if show_help {
+        println_out(root_help_text())
+        return 0u8
+    }
+    let cmd = match cmd_opt {
+        .None => {
+            if !is_interactive_terminal() {
+                println_out(root_help_text())
+                return 0u8
+            }
+            let client = create_client(globals)?
+            return run_tui(move client, TuiOptions {})
+        }
+        .Some(c) => c,
+    }
+
+    if cmd == "__complete" {
+        let words: Vec<str> = []
+        let start: u64 = if !rest.is_empty() && rest[0] == "--" { 1u64 } else { 0u64 }
+        let i = start
+        while i < rest.len() {
+            words.push(rest[i].clone())
+            i = i + 1u64
+        }
+        let cands = completion_candidates(words)
+        if !cands.is_empty() {
+            write_stdout("${std.text.join(cands, "\n")}\n")
+        }
+        return 0u8
+    }
+
+    if cmd == "tui" {
+        let o = parse_query_cmd_opts(rest, "tui")?
+        if o.help { println_out(command_help_text("tui")); return 0u8 }
+        validate_output_conflicts(o)?
+        let query = join_query_words(o.positionals)
+        let explicit_view: Option<TuiView> = match o.view {
+            .Some(v) => .Some(parse_tui_view(v)?),
+            .None => .None,
+        }
+        if query.is_some() && explicit_view is .Some(ev) && ev != TuiView.Search {
+            fail app_error("An initial query can only be combined with --view search.")
+        }
+        let sort = parse_sort(.Some(o.sort.clone()))?
+        let reverse = resolve_direction_reverse(sort, o.direction.clone(), o.reverse)
+        let category = parse_category(.Some(o.category.clone()))?
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let filters = parse_filters(o.filters.clone(), now_ms)?
+        require_interactive_terminal()?
+        let client = create_client(globals)?
+        let init_view = match explicit_view {
+            .Some(ev) => ev,
+            .None => if query.is_some() { TuiView.Search } else { TuiView.All },
+        }
+        return run_tui(move client, TuiOptions {
+            initial_query: query,
+            initial_view: init_view,
+            initial_category: category,
+            initial_sort: sort,
+            initial_reverse: reverse,
+            filters,
+        })
+    }
+
+    if cmd == "search" {
+        let o = parse_query_cmd_opts(rest, "search")?
+        if o.help { println_out(command_help_text("search")); return 0u8 }
+        validate_output_conflicts(o)?
+        let pos_q = join_query_words(o.positionals)
+        let title_non_empty = match o.title {
+            .Some(t) => !t.trim().is_empty(),
+            .None => false,
+        }
+        if pos_q.is_some() && title_non_empty {
+            fail app_error("Use either a positional search query or --title, not both.")
+        }
+        let query = match resolve_search_query(if pos_q.is_some() { pos_q } else { o.title.clone() }) {
+            .Some(q) => q,
+            .None => fail app_error("A query is required. Example: node-pirate search ubuntu"),
+        }
+        if o.order.is_some() && o.sort_explicit {
+            fail app_error("Use either --sort or the legacy --order alias, not both.")
+        }
+        let sort_raw = match o.order {
+            .Some(ord) => ord.clone(),
+            .None => o.sort.clone(),
+        }
+        let sort = parse_sort(.Some(sort_raw))?
+        let reverse = resolve_direction_reverse(sort, o.direction.clone(), o.reverse)
+        let category = parse_category(.Some(o.category.clone()))?
+        let limit = parse_non_neg_int(o.limit.clone() ?? "50", "limit")?
+        let offset = parse_non_neg_int(o.offset.clone(), "offset")?
+        let cols_opt: Option<Vec<TableColumn>> = match o.columns {
+            .Some(c) => .Some(parse_columns(c.clone())?),
+            .None => .None,
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let filters = parse_filters(o.filters.clone(), now_ms)?
+        let trackers: Option<Vec<str>> = if o.no_trackers { .Some([]) } else { .None }
+
+        let client = create_client(globals)?
+        let raw_resp = client.search(SearchOptions {
+            query: query.clone(),
+            category: category.clone(),
+            sort,
+            reverse,
+            limit: 0u64,
+        })?
+        let response = filter_response(raw_resp, filters, limit, offset)
+        let exit_code: u8 = if o.strict && response.partial {
+            3u8
+        } else if o.fail_empty && response.available_results == 0u64 {
+            2u8
+        } else {
+            0u8
+        }
+        if o.json {
+            println_out(json_search_output("search", .Some(query), .None, category, sort, reverse, limit, offset, filters, response, o.magnet, trackers))
+            return exit_code
+        }
+        if print_plain_results(response, o, trackers)? {
+            return exit_code
+        }
+        let color = use_ansi_color()
+        println_out("${paint("Results", "1;32", color)} · ${result_count_label(response)} · via ${response.endpoint}\n")
+        print_partial_warning(response)
+        print_torrent_table(response.results, sort, o.magnet, reverse, cols_opt, o.wide, trackers)?
+        print_filter_summary(response)
+        if response.results.is_empty() {
+            println_out("No results returned. Try a broader query or relax your filters.")
+        }
+        return exit_code
+    }
+
+    if cmd == "top" {
+        let o = parse_query_cmd_opts(rest, "top")?
+        if o.help { println_out(command_help_text("top")); return 0u8 }
+        validate_output_conflicts(o)?
+        if o.positionals.len() > 1u64 {
+            fail cli_error("too many arguments for 'top'. Expected at most 1 argument.", "cli.excessArguments")
+        }
+        let period_str = if o.positionals.is_empty() { "day" } else { o.positionals[0].clone() }
+        let period = parse_top_period(.Some(period_str))?
+        let sort = parse_sort(.Some(o.sort.clone()))?
+        let reverse = resolve_direction_reverse(sort, o.direction.clone(), o.reverse)
+        let category = parse_category(.Some(o.category.clone()))?
+        let limit = parse_non_neg_int(o.limit.clone() ?? "0", "limit")?
+        let offset = parse_non_neg_int(o.offset.clone(), "offset")?
+        let cols_opt: Option<Vec<TableColumn>> = match o.columns {
+            .Some(c) => .Some(parse_columns(c.clone())?),
+            .None => .None,
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let filters = parse_filters(o.filters.clone(), now_ms)?
+        let trackers: Option<Vec<str>> = if o.no_trackers { .Some([]) } else { .None }
+
+        let client = create_client(globals)?
+        let raw_resp = client.top(TopOptions {
+            period,
+            category: category.clone(),
+            sort,
+            reverse,
+            limit: 0u64,
+        })?
+        let response = filter_response(raw_resp, filters, limit, offset)
+        let exit_code: u8 = if o.strict && response.partial {
+            3u8
+        } else if o.fail_empty && response.available_results == 0u64 {
+            2u8
+        } else {
+            0u8
+        }
+        if o.json {
+            println_out(json_search_output("top", .None, .Some(period), category, sort, reverse, limit, offset, filters, response, o.magnet, trackers))
+            return exit_code
+        }
+        if print_plain_results(response, o, trackers)? {
+            return exit_code
+        }
+        let color = use_ansi_color()
+        let period_label = match period {
+            TopPeriod.Day => "24 hours",
+            TopPeriod.Week => "7 days",
+            TopPeriod.All => "full category ranking",
+        }
+        println_out("${paint("Top downloads", "1;32", color)} · ${period_label} · ${result_count_label(response)} · via ${response.endpoint}\n")
+        print_partial_warning(response)
+        print_torrent_table(response.results, sort, o.magnet, reverse, cols_opt, o.wide, trackers)?
+        print_filter_summary(response)
+        if response.results.is_empty() {
+            println_out("No top downloads returned. Try another category, period, or relax your filters.")
+        }
+        return exit_code
+    }
+
+    if cmd == "filter" {
+        let o = parse_query_cmd_opts(rest, "filter")?
+        if o.help { println_out(command_help_text("filter")); return 0u8 }
+        validate_output_conflicts(o)?
+        if o.positionals.len() > 1u64 {
+            fail cli_error("too many arguments for 'filter'. Expected at most 1 argument.", "cli.excessArguments")
+        }
+        let file_path = if o.positionals.is_empty() { "-" } else { o.positionals[0].clone() }
+        let sort = parse_sort(.Some(o.sort.clone()))?
+        let reverse = resolve_direction_reverse(sort, o.direction.clone(), o.reverse)
+        let category = parse_category(.Some(o.category.clone()))?
+        let limit = parse_non_neg_int(o.limit.clone() ?? "0", "limit")?
+        let offset = parse_non_neg_int(o.offset.clone(), "offset")?
+        let cols_opt: Option<Vec<TableColumn>> = match o.columns {
+            .Some(c) => .Some(parse_columns(c.clone())?),
+            .None => .None,
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let filters = parse_filters(o.filters.clone(), now_ms)?
+        let trackers: Option<Vec<str>> = if o.no_trackers { .Some([]) } else { .None }
+
+        let saved = read_saved_results(file_path)?
+        let cat_filtered: Vec<TorrentSummary> = []
+        for row in saved.results {
+            if matches_category(row.category, category) {
+                cat_filtered.push(row.clone())
+            }
+        }
+        let sorted_saved = SearchResponse {
+            endpoint: saved.endpoint,
+            results: sort_torrents(cat_filtered, sort, reverse),
+            available_results: cat_filtered.len(),
+            partial: saved.partial,
+            failed_sources: saved.failed_sources,
+        }
+        let response = filter_response(sorted_saved, filters, limit, offset)
+        let exit_code: u8 = if o.strict && response.partial {
+            3u8
+        } else if o.fail_empty && response.available_results == 0u64 {
+            2u8
+        } else {
+            0u8
+        }
+        if o.json {
+            println_out(json_search_output("filter", .None, .None, category, sort, reverse, limit, offset, filters, response, o.magnet, trackers))
+            return exit_code
+        }
+        if print_plain_results(response, o, trackers)? {
+            return exit_code
+        }
+        println_out("Saved results · ${result_count_label(response)}\n")
+        print_partial_warning(response)
+        print_torrent_table(response.results, sort, o.magnet, reverse, cols_opt, o.wide, trackers)?
+        print_filter_summary(response)
+        if response.results.is_empty() {
+            println_out("No saved results match. Try relaxing your filters.")
+        }
+        return exit_code
+    }
+
+    if cmd == "details" {
+        let json = false
+        let magnet = false
+        let no_trackers = false
+        let pos: Vec<str> = []
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("details")); return 0u8 }
+            else if raw == "--json" { json = true }
+            else if raw == "--magnet" { magnet = true }
+            else if raw == "--no-trackers" { no_trackers = true }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { pos.push(raw.clone()) }
+        }
+        if pos.len() != 1u64 {
+            fail cli_error("details requires exactly one torrent ID or URL.", "cli.missingArgument")
+        }
+        let id = parse_torrent_reference(pos[0])?
+        let trackers: Option<Vec<str>> = if no_trackers { .Some([]) } else { .None }
+        let client = create_client(globals)?
+        let resp = client.details(id)?
+        if json {
+            println_out(json_details_output(resp, magnet, trackers))
+            return 0u8
+        }
+        let t = resp.torrent.summary
+        let color = use_ansi_color()
+        println_out("${paint(sanitize_single_line(t.name), "1;36", color)}\n")
+        println_out("ID:       ${sanitize_single_line(t.id)}")
+        println_out("Size:     ${format_bytes(t.size)}")
+        println_out("Files:    ${t.file_count}")
+        println_out("Seeders:  ${t.seeders}")
+        println_out("Leechers: ${t.leechers}")
+        println_out("Added:    ${format_date(t.added_ms)}")
+        println_out("Category: ${category_label(t.category)} (${t.category})")
+        let uploader = sanitize_single_line(t.username)
+        let status_s = sanitize_single_line(t.status)
+        println_out("Uploader: ${if uploader.is_empty() { "anonymous" } else { uploader }}")
+        println_out("Status:   ${if status_s.is_empty() { "unknown" } else { status_s }}")
+        println_out("Hash:     ${sanitize_single_line(t.info_hash)}")
+        let imdb_url = create_imdb_url(t.name, t.imdb_id)
+        let imdb_search = create_imdb_search_url(t.name)
+        if imdb_url != imdb_search {
+            println_out("IMDb:     ${imdb_url}")
+        }
+        println_out("IMDb find: ${imdb_search}")
+        if magnet {
+            println_out("Magnet:   ${create_magnet_uri_for(t, trackers)?}")
+        }
+        if !resp.torrent.description.is_empty() {
+            println_out("\n${sanitize_multiline(resp.torrent.description)}")
+        }
+        return 0u8
+    }
+
+    if cmd == "magnet" {
+        let no_trackers = false
+        let pos: Vec<str> = []
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("magnet")); return 0u8 }
+            else if raw == "--no-trackers" { no_trackers = true }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { pos.push(raw.clone()) }
+        }
+        if pos.len() != 1u64 {
+            fail cli_error("magnet requires exactly one torrent ID or URL.", "cli.missingArgument")
+        }
+        let id = parse_torrent_reference(pos[0])?
+        let trackers: Option<Vec<str>> = if no_trackers { .Some([]) } else { .None }
+        let client = create_client(globals)?
+        let resp = client.details(id)?
+        println_out(create_magnet_uri_for(resp.torrent.summary, trackers)?)
+        return 0u8
+    }
+
+    if cmd == "imdb" {
+        let force_search = false
+        let pos: Vec<str> = []
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("imdb")); return 0u8 }
+            else if raw == "--search" { force_search = true }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { pos.push(raw.clone()) }
+        }
+        if pos.len() != 1u64 {
+            fail cli_error("imdb requires exactly one torrent ID or URL.", "cli.missingArgument")
+        }
+        let id = parse_torrent_reference(pos[0])?
+        let client = create_client(globals)?
+        let resp = client.details(id)?
+        let t = resp.torrent.summary
+        println_out(if force_search { create_imdb_search_url(t.name) } else { create_imdb_url(t.name, t.imdb_id) })
+        return 0u8
+    }
+
+    if cmd == "download" {
+        let no_trackers = false
+        let flag_id: Option<str> = .None
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let raw = rest[i]
+            let (flag, inline_v) = split_inline_flag(raw)
+            if flag == "-h" || flag == "--help" { println_out(command_help_text("download")); return 0u8 }
+            else if flag == "--no-trackers" { no_trackers = true; i = i + 1u64 }
+            else if flag == "-i" || flag == "--id" {
+                let (v, ni) = consume_opt_value(rest, mut i, flag, inline_v)?
+                flag_id = .Some(v)
+                i = ni + 1u64
+            } else if raw.starts_with("-") {
+                fail cli_error("unknown option '${raw}'", "cli.unknownOption")
+            } else {
+                pos.push(raw.clone())
+                i = i + 1u64
+            }
+        }
+        if pos.len() > 1u64 {
+            fail cli_error("too many arguments for 'download'.", "cli.excessArguments")
+        }
+        if !pos.is_empty() && flag_id.is_some() {
+            fail app_error("Use either a positional torrent ID or --id, not both.")
+        }
+        let raw_id = if !pos.is_empty() {
+            pos[0].clone()
+        } else {
+            match flag_id {
+                .Some(v) => v,
+                .None => fail app_error("A torrent ID is required. Example: node-pirate download 12345"),
+            }
+        }
+        let id = parse_torrent_reference(raw_id)?
+        let trackers: Option<Vec<str>> = if no_trackers { .Some([]) } else { .None }
+        let client = create_client(globals)?
+        let resp = client.details(id)?
+        println_out(create_magnet_uri_for(resp.torrent.summary, trackers)?)
+        return 0u8
+    }
+
+    if cmd == "endpoints" {
+        let json = false
+        let strict = false
+        let sort_by_latency = false
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let raw = rest[i]
+            let (flag, inline_v) = split_inline_flag(raw)
+            if flag == "-h" || flag == "--help" { println_out(command_help_text("endpoints")); return 0u8 }
+            else if flag == "--json" { json = true; i = i + 1u64 }
+            else if flag == "--strict" { strict = true; i = i + 1u64 }
+            else if flag == "--sort" {
+                let (v, ni) = consume_opt_value(rest, mut i, flag, inline_v)?
+                let vl = ascii_lower(v.trim())
+                if vl == "latency" { sort_by_latency = true }
+                else if vl != "default" { fail app_error("Unknown endpoints sort \"${v}\". Use latency or default.") }
+                i = ni + 1u64
+            } else if raw.starts_with("-") {
+                fail cli_error("unknown option '${raw}'", "cli.unknownOption")
+            } else {
+                fail cli_error("too many arguments for 'endpoints'.", "cli.excessArguments")
+            }
+        }
+        let client = create_client(globals)?
+        let health = client.health()
+        if sort_by_latency {
+            health.sort_by { (a: EndpointHealth, b: EndpointHealth) -> std.Ordering =>
+                if a.ok != b.ok {
+                    if a.ok { std.Ordering.Less } else { std.Ordering.Greater }
+                } else {
+                    a.latency_ms.cmp(b.latency_ms)
+                }
+            }
+        }
+        let available: u64 = 0u64
+        for h in health {
+            if h.ok { available = available + 1u64 }
+        }
+        if json {
+            println_out(json_endpoints_output(health))
+        } else {
+            let color = use_ansi_color()
+            for h in health {
+                let badge = if h.ok { paint("ok  ", "1;32", color) } else { paint("fail", "1;31", color) }
+                let bar = if h.ok { paint(latency_bar(h.latency_ms), "36", color) } else { paint("░░░░░", "2", color) }
+                let err_part = match h.error {
+                    .Some(e) => "  ${e}",
+                    .None => "",
+                }
+                println_out("${badge}  ${pad_left("${h.latency_ms}", 5u64)} ms  ${bar}  ${h.url}${err_part}")
+            }
+            let word = if health.len() == 1u64 { "endpoint" } else { "endpoints" }
+            println_out("\n${available}/${health.len()} ${word} available.")
+        }
+        let failed = if strict { available < health.len() } else { available == 0u64 }
+        return if failed { 1u8 } else { 0u8 }
+    }
+
+    if cmd == "categories" {
+        let json = false
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("categories")); return 0u8 }
+            else if raw == "--json" { json = true }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { fail cli_error("too many arguments for 'categories'.", "cli.excessArguments") }
+        }
+        if json {
+            println_out(json_categories_output())
+            return 0u8
+        }
+        let color = use_ansi_color()
+        println_out(paint("${pad_right("Name", 14u64)}${pad_right("IDs", 20u64)}Description", "1;36", color))
+        println_out("${pad_right(repeat_str("─", 12u64), 14u64)}${pad_right(repeat_str("─", 18u64), 20u64)}${repeat_str("─", 40u64)}")
+        for g in category_groups() {
+            let id_strs: Vec<str> = []
+            for id in g.ids { id_strs.push("${id}") }
+            println_out("${pad_right(g.name, 14u64)}${pad_right(std.text.join(id_strs, ","), 20u64)}${g.description}")
+        }
+        return 0u8
+    }
+
+    if cmd == "config" {
+        let is_init = false
+        let json = false
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("config")); return 0u8 }
+            else if raw == "init" { is_init = true }
+            else if raw == "--json" { json = true }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { fail cli_error("unknown subcommand '${raw}' for 'config'.", "cli.unknownCommand") }
+        }
+        if is_init {
+            let created = initialize_config(globals.config_path)?
+            if json {
+                println_out(json_config_init_output(created))
+            } else {
+                println_out("Created ${sanitize_single_line(created)}. Edit apiEndpoints and requestTimeoutMs to customize it.")
+            }
+            return 0u8
+        }
+        let cfg = resolve_config(globals)?
+        if json {
+            println_out(json_config_output(cfg))
+            return 0u8
+        }
+        println_out("Config path: ${cfg.config_path}")
+        println_out("Timeout:     ${cfg.request_timeout_ms} ms (${config_source_name(cfg.timeout_source)})")
+        println_out("Endpoints:   ${config_source_name(cfg.endpoint_source)}")
+        let idx: u64 = 0u64
+        for ep in cfg.endpoints {
+            println_out("  ${idx + 1u64}. ${redact_endpoint(ep)}")
+            idx = idx + 1u64
+        }
+        return 0u8
+    }
+
+    if cmd == "completion" {
+        let pos: Vec<str> = []
+        for raw in rest {
+            if raw == "-h" || raw == "--help" { println_out(command_help_text("completion")); return 0u8 }
+            else if raw.starts_with("-") { fail cli_error("unknown option '${raw}'", "cli.unknownOption") }
+            else { pos.push(raw.clone()) }
+        }
+        if pos.len() > 1u64 {
+            fail cli_error("too many arguments for 'completion'.", "cli.excessArguments")
+        }
+        let shell_arg: Option<str> = if pos.is_empty() { .None } else { .Some(pos[0].clone()) }
+        let shell = resolve_completion_shell(shell_arg, std.sys.Env.var("SHELL"))?
+        println_out(completion_script(shell))
+        return 0u8
+    }
+
+    fail app_error("Unknown command \"${cmd}\". Run `node-pirate --help` to list available commands.")
+}

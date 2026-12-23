@@ -1,0 +1,101 @@
+name: Build and publish native Blood release
+
+on:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-14
+            target: macos-arm64
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag matches package.blood version
+        shell: bash
+        run: |
+          VERSION=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)
+          EXPECTED="v${VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED}" ]; then
+            echo "Expected release tag ${EXPECTED}, received ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/${{ github.event.repository.default_branch }}"
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and build native binary
+        shell: bash
+        run: |
+          blood check
+          blood test
+          mkdir -p dist
+          blood build node_pirate.main -o dist/node-pirate --release
+          ./dist/node-pirate --version
+          tar -czf "dist/node-pirate-${{ matrix.target }}.tar.gz" -C dist node-pirate
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-pirate-${{ matrix.target }}
+          path: dist/node-pirate-${{ matrix.target }}.tar.gz
+
+  publish-assets:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum node-pirate-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            artifacts/node-pirate-*.tar.gz \
+            artifacts/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

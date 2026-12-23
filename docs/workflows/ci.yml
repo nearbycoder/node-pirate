@@ -1,0 +1,52 @@
+name: Blood CI and security checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Typecheck, ownership check, and test
+        run: |
+          blood check
+          blood test
+
+      - name: Build release binary
+        run: |
+          mkdir -p dist
+          blood build node_pirate.main -o dist/node-pirate --release
+          ./dist/node-pirate --version
+          ./dist/node-pirate categories --json > /dev/null
+          ./dist/node-pirate completion bash > /dev/null

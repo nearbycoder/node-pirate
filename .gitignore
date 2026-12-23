@@ -1,7 +1,6 @@
-node_modules/
+.blood/
 dist/
-coverage/
-.env*
-.npmrc
-*.log
+node-pirate
+*.o
+*.a
 .DS_Store

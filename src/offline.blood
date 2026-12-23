@@ -1,0 +1,252 @@
+namespace node_pirate;
+
+pub const MAX_SAVED_RESULTS_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_SAVED_RESULTS_COUNT: u64 = 5_000u64
+
+pub fn read_saved_results(path: str) -> SearchResponse needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let bytes = std.bytes.Bytes.new()
+    if path == "-" {
+        if std.sys.Stdio.is_tty(0i32) {
+            fail app_error("Pipe saved JSON to filter or supply a file path.")
+        }
+        loop {
+            let n = try { std.sys.Stdio.read_in(mut bytes)? } catch {
+                std.sys.IoError { .. } => fail app_error("Failed to read saved JSON from stdin.")
+            }
+            if bytes.len() > MAX_SAVED_RESULTS_BYTES {
+                fail app_error("Saved results exceed the 8 MiB input limit.")
+            }
+            if n == 0u64 {
+                break
+            }
+        }
+    } else {
+        let data = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => fail app_error("Could not read saved results file ${path}.")
+        }
+        if data.len() > MAX_SAVED_RESULTS_BYTES {
+            fail app_error("Saved results exceed the 8 MiB input limit.")
+        }
+        bytes.push_bytes(data.view_of())
+    }
+    parse_saved_results(bytes.view_of())?
+}
+
+pub fn parse_saved_results(raw: [u8]) -> SearchResponse fails { AppError } {
+    let root = std.json.Cursor.new(raw)
+    let kind = try { root.kind()? } catch {
+        std.json.Bad { .. } => fail app_error("Invalid saved JSON.")
+    }
+
+    let endpoint = "saved JSON"
+    let partial = false
+    let failed_sources: u64 = 0u64
+    let results: Vec<TorrentSummary> = []
+    let found_rows = false
+
+    if kind == std.json.Kind.Array {
+        results = parse_saved_array(root)?
+        found_rows = true
+    } else if kind == std.json.Kind.Object {
+        let iter = root
+        loop {
+            let f_opt = try { iter.next_field()? } catch {
+                std.json.Bad { .. } => fail app_error("Invalid saved JSON.")
+            }
+            let f = match f_opt {
+                .None => break,
+                .Some(fld) => fld,
+            }
+            let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => fail app_error("Invalid saved JSON.") }
+            if key == "results" {
+                let rk = try { f.value.kind()? } catch { std.json.Bad { .. } => fail app_error("Invalid saved JSON.") }
+                if rk == std.json.Kind.Array {
+                    results = parse_saved_array(f.value)?
+                    found_rows = true
+                }
+            } else if key == "endpoint" {
+                let ek = try { f.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if ek == std.json.Kind.Str {
+                    let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => "" }
+                    endpoint = redact_endpoint(s)
+                }
+            } else if key == "partial" {
+                let pk = try { f.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if pk == std.json.Kind.Bool {
+                    partial = try { f.value.as_bool()? } catch { std.json.Bad { .. } => false }
+                }
+            } else if key == "failedSources" {
+                let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if fk == std.json.Kind.Number {
+                    let n = try { f.value.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+                    if n > 0u64 && n <= MAX_SAFE_INTEGER {
+                        failed_sources = n
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_rows {
+        fail app_error("Expected a saved JSON results array with at most 5000 entries.")
+    }
+
+    let final_failed = if partial {
+        if failed_sources > 0u64 { failed_sources } else { 1u64 }
+    } else {
+        0u64
+    }
+
+    let available = results.len()
+    SearchResponse {
+        endpoint,
+        results: move results,
+        available_results: available,
+        partial,
+        failed_sources: final_failed,
+    }
+}
+
+fn parse_saved_array(arr: std.json.Cursor) -> Vec<TorrentSummary> fails { AppError } {
+    let results: Vec<TorrentSummary> = []
+    let index: u64 = 0u64
+    let iter = arr
+    loop {
+        let elem_opt = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => fail app_error("Invalid saved JSON.")
+        }
+        let elem = match elem_opt {
+            .None => break,
+            .Some(e) => e,
+        }
+        index = index + 1u64
+        if index > MAX_SAVED_RESULTS_COUNT {
+            fail app_error("Expected a saved JSON results array with at most 5000 entries.")
+        }
+        let row = parse_saved_row(elem, index)?
+        results.push(move row)
+    }
+    results
+}
+
+fn parse_saved_row(elem: std.json.Cursor, row_num: u64) -> TorrentSummary fails { AppError } {
+    let kind = try { elem.kind()? } catch {
+        std.json.Bad { .. } => fail app_error("Invalid saved torrent at row ${row_num}.")
+    }
+    if kind != std.json.Kind.Object {
+        fail app_error("Invalid saved torrent at row ${row_num}.")
+    }
+
+    let id: Option<str> = .None
+    let info_hash: Option<str> = .None
+    let name: Option<str> = .None
+    let username: Option<str> = .None
+    let status: Option<str> = .None
+    let seeders: Option<u64> = .None
+    let leechers: Option<u64> = .None
+    let size: Option<u64> = .None
+    let file_count: Option<u64> = .None
+    let category: Option<u64> = .None
+    let added_at: Option<str> = .None
+    let imdb_id: Option<str> = .None
+
+    let iter = elem
+    loop {
+        let f_opt = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail app_error("Invalid saved torrent at row ${row_num}.")
+        }
+        let f = match f_opt {
+            .None => break,
+            .Some(fld) => fld,
+        }
+        let key = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => fail app_error("Invalid saved torrent at row ${row_num}.") }
+        if key == "id" {
+            id = strict_json_str(f.value)
+        } else if key == "infoHash" {
+            info_hash = strict_json_str(f.value)
+        } else if key == "name" {
+            name = strict_json_str(f.value)
+        } else if key == "username" {
+            username = strict_json_str(f.value)
+        } else if key == "status" {
+            status = strict_json_str(f.value)
+        } else if key == "seeders" {
+            seeders = strict_json_safe_u64(f.value)
+        } else if key == "leechers" {
+            leechers = strict_json_safe_u64(f.value)
+        } else if key == "size" {
+            size = strict_json_safe_u64(f.value)
+        } else if key == "fileCount" {
+            file_count = strict_json_safe_u64(f.value)
+        } else if key == "category" {
+            category = strict_json_safe_u64(f.value)
+        } else if key == "addedAt" {
+            added_at = strict_json_str(f.value)
+        } else if key == "imdbId" {
+            if strict_json_str(f.value) is .Some(v) && is_valid_imdb_id(v) {
+                imdb_id = .Some(v)
+            }
+        }
+    }
+
+    let id_v = match id { .Some(v) if is_torrent_id(v) => v, _ => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let hash_v = match info_hash { .Some(v) if is_valid_info_hash(v) => ascii_upper(v), _ => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let name_raw = match name { .Some(v) if v.len() <= 4096u64 => v, _ => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let user_raw = match username { .Some(v) if v.len() <= 4096u64 => v, _ => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let status_raw = match status { .Some(v) if v.len() <= 4096u64 => v, _ => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let clean_name = sanitize_single_line(name_raw)
+    if clean_name.is_empty() {
+        fail app_error("Invalid saved torrent at row ${row_num}.")
+    }
+    let seeders_v = match seeders { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let leechers_v = match leechers { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let size_v = match size { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let files_v = match file_count { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let cat_v = match category { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let added_str = match added_at { .Some(v) => v, .None => fail app_error("Invalid saved torrent at row ${row_num}.") }
+    let added_ms = try { parse_iso8601_epoch_ms(added_str)? } catch {
+        _ => fail app_error("Invalid saved torrent at row ${row_num}.")
+    }
+
+    TorrentSummary {
+        id: id_v,
+        name: clean_name,
+        info_hash: hash_v,
+        leechers: leechers_v,
+        seeders: seeders_v,
+        size: size_v,
+        file_count: files_v,
+        username: sanitize_single_line(user_raw),
+        added_ms,
+        status: sanitize_single_line(status_raw),
+        category: cat_v,
+        imdb_id,
+    }
+}
+
+fn strict_json_str(c: std.json.Cursor) -> Option<str> {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != std.json.Kind.Str {
+        return .None
+    }
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn strict_json_safe_u64(c: std.json.Cursor) -> Option<u64> {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != std.json.Kind.Number {
+        return .None
+    }
+    let raw = try {
+        let b = c.raw()?
+        std.text.from_utf8_slice(b)?
+    } catch { _ => return .None }
+    if !is_all_ascii_digits(raw.trim()) {
+        return .None
+    }
+    let v = try { std.num.parse_u64(raw.trim())? } catch { _ => return .None }
+    if v > MAX_SAFE_INTEGER {
+        return .None
+    }
+    .Some(v)
+}

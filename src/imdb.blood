@@ -1,0 +1,25 @@
+namespace node_pirate;
+
+pub fn create_imdb_search_url(name: str) -> str {
+    let encoded = url_encode_component(sanitize_single_line(name))
+    "https://www.imdb.com/find/?q=${encoded}&s=tt"
+}
+
+pub fn is_valid_imdb_id(value: str) -> bool {
+    let trimmed = ascii_lower(value.trim())
+    if trimmed.len() < 3u64 || !trimmed.starts_with("tt") {
+        return false
+    }
+    let rest: view str = trimmed[2u64..trimmed.len()]
+    is_all_ascii_digits(rest.clone())
+}
+
+pub fn create_imdb_url(name: str, imdb_id: Option<str>) -> str {
+    if imdb_id is .Some(raw) {
+        let trimmed = ascii_lower(raw.trim())
+        if is_valid_imdb_id(trimmed) {
+            return "https://www.imdb.com/title/${trimmed}/"
+        }
+    }
+    create_imdb_search_url(name)
+}

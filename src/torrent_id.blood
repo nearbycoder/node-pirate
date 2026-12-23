@@ -1,0 +1,41 @@
+namespace node_pirate;
+
+pub const MAX_TORRENT_ID_LENGTH: u64 = 20u64
+
+pub fn is_torrent_id(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_TORRENT_ID_LENGTH {
+        return false
+    }
+    is_all_ascii_digits(value)
+}
+
+/// Extract identity only; pasted URLs are never fetched.
+pub fn parse_torrent_reference(value: str) -> str fails { AppError } {
+    let input = value.trim()
+    if is_torrent_id(input) {
+        return input
+    }
+    let parsed = try { parse_url(input)? } catch {
+        _ => fail app_error("Use a numeric torrent ID or an HTTP(S) torrent page URL.")
+    }
+    if (parsed.scheme != "https" && parsed.scheme != "http") || !parsed.username.is_empty() || !parsed.password.is_empty() || parsed.has_at {
+        fail app_error("Torrent page URLs must use HTTP(S) without credentials.")
+    }
+    // Check /torrent/<id>(/|$)
+    if parsed.path.starts_with("/torrent/") {
+        let rest: view str = parsed.path[9u64..parsed.path.len()]
+        let end_idx = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+        let candidate: view str = rest[0u64..end_idx]
+        if is_torrent_id(candidate.to_owned()) {
+            return candidate.to_owned()
+        }
+    }
+    // Check /description.php?id=<id> or /torrent.php?id=<id> with exactly one id param
+    if parsed.path == "/description.php" || parsed.path == "/torrent.php" {
+        let ids: Vec<str> = query_param_values(parsed.query, "id")
+        if ids.len() == 1u64 && is_torrent_id(ids[0]) {
+            return ids[0].clone()
+        }
+    }
+    fail app_error("URL must contain /torrent/<id> or /description.php?id=<id>.")
+}

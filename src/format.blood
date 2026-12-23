@@ -1,0 +1,135 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show, Copy)
+pub struct ResultColumn {
+    pub key: SortOrder,
+    pub width: u64,
+}
+
+pub fn truncate(value: str, width: u64) -> str {
+    fit_to_width(value, width)
+}
+
+pub fn result_columns(width: u64) -> Vec<ResultColumn> {
+    let safe_w = if width < 24u64 { 24u64 } else { width }
+    let cols: Vec<ResultColumn> = []
+    let fixed_keys: Vec<SortOrder> = []
+    let fixed_widths: Vec<u64> = []
+
+    if safe_w >= 42u64 {
+        cols.push(ResultColumn { key: SortOrder.Category, width: 5u64 })
+    }
+    if safe_w >= 80u64 {
+        fixed_keys = [SortOrder.Seeders, SortOrder.Leechers, SortOrder.Size, SortOrder.Date]
+        fixed_widths = [7u64, 7u64, 9u64, 10u64]
+    } else if safe_w >= 58u64 {
+        fixed_keys = [SortOrder.Seeders, SortOrder.Size, SortOrder.Date]
+        fixed_widths = [7u64, 9u64, 10u64]
+    } else {
+        fixed_keys = [SortOrder.Seeders, SortOrder.Date]
+        fixed_widths = [7u64, 10u64]
+    }
+
+    let separators = (cols.len() + fixed_keys.len()) * 2u64
+    let occupied = separators
+    for c in cols {
+        occupied = occupied + c.width
+    }
+    for fw in fixed_widths {
+        occupied = occupied + fw
+    }
+    let name_w = if safe_w > occupied { safe_w - occupied } else { 1u64 }
+    cols.push(ResultColumn { key: SortOrder.Name, width: name_w })
+    let i: u64 = 0u64
+    while i < fixed_keys.len() {
+        cols.push(ResultColumn { key: fixed_keys[i], width: fixed_widths[i] })
+        i = i + 1u64
+    }
+    cols
+}
+
+pub fn format_result_line(torrent: TorrentSummary, width: u64 = 96u64) -> str {
+    let cols = result_columns(width)
+    let seeders = pad_left("${torrent.seeders}", 5u64)
+    let leechers = pad_left("${torrent.leechers}", 5u64)
+    let size = pad_left(format_bytes(torrent.size), 9u64)
+    let date = format_date(torrent.added_ms)
+    let category = pad_right(category_label(torrent.category), 5u64)
+    let parts: Vec<str> = []
+    for col in cols {
+        let cell = match col.key {
+            SortOrder.Category => fit_to_width(category, col.width),
+            SortOrder.Name => fit_to_width(torrent.name, col.width),
+            SortOrder.Seeders => pad_left("S ${seeders}", col.width),
+            SortOrder.Leechers => pad_left("L ${leechers}", col.width),
+            SortOrder.Size => pad_left(size, col.width),
+            SortOrder.Date => fit_to_width(date, col.width),
+        }
+        parts.push(cell)
+    }
+    std.text.join(parts, "  ")
+}
+
+pub fn format_result_header(width: u64, active_sort: SortOrder, reversed: bool = false) -> str {
+    let cols = result_columns(width)
+    let arrow = match sort_direction(active_sort, reversed) {
+        SortDirection.Asc => "↑",
+        SortDirection.Desc => "↓",
+    }
+    let parts: Vec<str> = []
+    for col in cols {
+        let base = match col.key {
+            SortOrder.Category => "Type",
+            SortOrder.Name => "Name",
+            SortOrder.Seeders => "Seeds",
+            SortOrder.Leechers => "Leech",
+            SortOrder.Size => "Size",
+            SortOrder.Date => "Date",
+        }
+        let label = if col.key == active_sort { "${base}${arrow}" } else { base }
+        parts.push(truncate(label, col.width))
+    }
+    std.text.join(parts, "  ")
+}
+
+pub fn result_sort_at_column(x: i64, width: u64) -> Option<SortOrder> {
+    if x < 0i64 {
+        return .None
+    }
+    let xu = x.to_u64()
+    let offset: u64 = 0u64
+    for col in result_columns(width) {
+        if xu >= offset && xu < offset + col.width {
+            return .Some(col.key)
+        }
+        offset = offset + col.width + 2u64
+    }
+    .None
+}
+
+pub fn result_sort_columns(width: u64) -> Vec<SortOrder> {
+    let out: Vec<SortOrder> = []
+    for col in result_columns(width) {
+        out.push(col.key)
+    }
+    out
+}
+
+pub fn format_details(torrent: TorrentSummary) -> str {
+    let id = sanitize_single_line(torrent.id)
+    let info_hash = sanitize_single_line(torrent.info_hash)
+    let name = sanitize_single_line(torrent.name)
+    let status = sanitize_single_line(torrent.status)
+    let username = sanitize_single_line(torrent.username)
+    let file_word = if torrent.file_count == 1u64 { "file" } else { "files" }
+    let uploader_disp = if username.is_empty() { "anonymous" } else { username }
+    let status_disp = if status.is_empty() { "unknown" } else { status }
+    let lines: Vec<str> = [
+        name,
+        "ID ${id}  •  ${format_bytes(torrent.size)}  •  ${torrent.file_count} ${file_word}",
+        "Seeders ${torrent.seeders}  •  Leechers ${torrent.leechers}  •  Added ${format_date(torrent.added_ms)}",
+        "Uploader ${uploader_disp}  •  Status ${status_disp}",
+        "Hash ${info_hash}",
+    ]
+    std.text.join(lines, "\n")
+}

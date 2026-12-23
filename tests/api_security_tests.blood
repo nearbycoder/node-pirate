@@ -1,0 +1,224 @@
+namespace node_pirate;
+
+fn fixture_raw_json(id: str = "59191690", hash: str = "2C6B6858D61DA9543D4231A71DB4B1C9264B0685", name: str = "Ubuntu 22.04 LTS") -> str {
+    "{\"id\":\"${id}\",\"name\":\"${name}\",\"info_hash\":\"${hash}\",\"leechers\":\"11\",\"seeders\":\"34\",\"size\":\"3654957056\",\"num_files\":\"1\",\"username\":\"rjaa\",\"added\":\"1652877231\",\"status\":\"vip\",\"category\":\"301\",\"imdb\":\"\"}"
+}
+
+test "security: rejects terminal-control, non-numeric, and unbounded torrent IDs" {
+    let max_id = "99999999999999999999"
+    let too_long = "999999999999999999999"
+    let default_hash = "2C6B6858D61DA9543D4231A71DB4B1C9264B0685"
+
+    let payload = "[${fixture_raw_json("12\\u001b]52;c;clip\\u0007")},${fixture_raw_json("12\\u001b[2J")},${fixture_raw_json("12x")},${fixture_raw_json("-12")},${fixture_raw_json(too_long)},${fixture_raw_json(max_id, "9999999999999999999999999999999999999999")},${fixture_raw_json()}]"
+    let parsed = parse_search_payload(std.bytes.of_str(payload).view_of())?
+    assert parsed.len() == 2u64
+    assert parsed[0].id == max_id
+    assert parsed[1].id == "59191690"
+
+    let h_ok = http.ClientHeaders.new()
+    h_ok.set("content-type", "application/json")?
+    let body_ok = std.bytes.of_str(fixture_raw_json("59191690", default_hash, "Ubuntu 22.04 LTS"))
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/t.php" }, 200u16, move h_ok, move body_ok))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
+        let client = ApiBayClient.new(["https://api.example/"])?
+        let det = client.details("59191690")?
+        assert det.torrent.summary.id == "59191690"
+
+        for bad_id in ["12x", "-12", "1.2", too_long] {
+            let rejected = try { let _ = client.details(bad_id)?; false } catch { _ => true }
+            assert rejected
+        }
+    }
+}
+
+test "security: malformed HTML entities, bidi controls, and field length bounds" {
+    let default_hash = "2C6B6858D61DA9543D4231A71DB4B1C9264B0685"
+    for ent in ["&#1114112;", "&#x110000;", "&#999999999999999999999999999999;", "&#xFFFFFFFFFFFFFFFFFFFFFFFF;"] {
+        let arr = "[${fixture_raw_json("59191690", default_hash, "safe ${ent} title")}]"
+        let rows = parse_search_payload(std.bytes.of_str(arr).view_of())?
+        assert rows.len() == 1u64
+        assert rows[0].name.starts_with("safe ")
+    }
+
+    // BiDi formatting controls stripped
+    let bidi = "\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}"
+    let arr = "[{\"id\":\"1\",\"name\":\"safe${bidi}name\",\"info_hash\":\"2C6B6858D61DA9543D4231A71DB4B1C9264B0685\",\"leechers\":\"1\",\"seeders\":\"5\",\"size\":\"100\",\"num_files\":\"1\",\"username\":\"safe${bidi}user\",\"added\":\"1652877231\",\"status\":\"safe${bidi}status\",\"category\":\"301\"}]"
+    let rows = parse_search_payload(std.bytes.of_str(arr).view_of())?
+    assert rows[0].name == "safename"
+    assert rows[0].username == "safeuser"
+    assert rows[0].status == "safestatus"
+
+    // Field bounds (512 name, 128 username, 64 status, 32 imdb)
+    let long_n = repeat_str("n", 2000u64)
+    let long_u = repeat_str("u", 500u64)
+    let long_s = repeat_str("s", 300u64)
+    let long_i = repeat_str("i", 200u64)
+    let bounded_arr = "[{\"id\":\"1\",\"name\":\"${long_n}\",\"info_hash\":\"2C6B6858D61DA9543D4231A71DB4B1C9264B0685\",\"leechers\":\"1\",\"seeders\":\"5\",\"size\":\"100\",\"num_files\":\"1\",\"username\":\"${long_u}\",\"added\":\"1652877231\",\"status\":\"${long_s}\",\"category\":\"301\",\"imdb\":\"${long_i}\"}]"
+    let brows = parse_search_payload(std.bytes.of_str(bounded_arr).view_of())?
+    assert brows[0].name.len() == 512u64
+    assert brows[0].username.len() == 128u64
+    assert brows[0].status.len() == 64u64
+    assert (brows[0].imdb_id ?? "").len() == 32u64
+
+    // format_details strips escapes even from custom sources
+    let dirty = TorrentSummary {
+        id: "12\u{1b}]52;c;clip\u{07}",
+        name: "safe\u{1b}[2Jname",
+        info_hash: "2C6B6858D61DA9543D4231A71DB4B1C9264B0685",
+        leechers: 1u64,
+        seeders: 2u64,
+        size: 100u64,
+        file_count: 1u64,
+        username: "user\u{202e}name",
+        added_ms: 1_652_877_231_000i64,
+        status: "trusted\u{1b}[31m",
+        category: 301u64,
+    }
+    let formatted = format_details(dirty)
+    assert !formatted.contains("\u{1b}")
+    assert !formatted.contains("\u{07}")
+    assert !formatted.contains("\u{202e}")
+    assert formatted.contains("ID 12")
+}
+
+test "security: rejects invalid dates individually and excessive result arrays" {
+    let arr = "[{\"id\":\"1\",\"name\":\"a\",\"info_hash\":\"1111111111111111111111111111111111111111\",\"added\":\"not-a-date\"},{\"id\":\"2\",\"name\":\"b\",\"info_hash\":\"2222222222222222222222222222222222222222\",\"added\":\"9007199254740991\"},${fixture_raw_json("3", "3333333333333333333333333333333333333333")}]"
+    let rows = parse_search_payload(std.bytes.of_str(arr).view_of())?
+    assert rows.len() == 1u64
+    assert rows[0].id == "3"
+    assert format_iso8601(rows[0].added_ms) == "2022-05-18T12:33:51.000Z"
+
+    // 5001 entries rejected
+    let big = std.bytes.Bytes.with_capacity(60_000u64)
+    big.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < 5_001u64 {
+        if i > 0u64 { big.push_byte(44u8) }
+        big.push_str("{}")
+        i = i + 1u64
+    }
+    big.push_byte(93u8)
+    let too_many = try { let _ = parse_search_payload(big.view_of())?; false } catch { _ => true }
+    assert too_many
+}
+
+test "security: redirects (cross-origin, credential-bearing, max hops, same-origin)" {
+    // Cross-origin redirect rejected
+    let h_cross = http.ClientHeaders.new()
+    h_cross.set("location", "https://other.example/stolen")?
+    let cfg_cross = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Prefix { prefix: "/base/q.php" }, 302u16, move h_cross, []))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg_cross) } {
+        let client = ApiBayClient.new(["https://user:secret@api.example/base/"])?
+        let failed = try { let _ = client.search(SearchOptions { query: "ubuntu" })?; false } catch { AppError.EndpointPool { .. } => true, _ => false }
+        assert failed
+        let st = client.stat_for("https://api.example/base/")
+        assert st.is_some()
+        assert (st ?? EndpointStats { endpoint: "" }).last_error.is_some()
+        assert client.endpoints == ["https://api.example/base/"]
+    }
+
+    // Same-origin redirect followed cleanly
+    let h_same = http.ClientHeaders.new()
+    h_same.set("location", "/redirected/q.php")?
+    let h_ok = http.ClientHeaders.new()
+    h_ok.set("content-type", "application/json")?
+    let body_ok = std.bytes.of_str("[${fixture_raw_json()}]")
+    let cfg_same = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Prefix { prefix: "/base/q.php" }, 307u16, move h_same, []))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/redirected/q.php" }, 200u16, move h_ok, move body_ok))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg_same) } {
+        let client = ApiBayClient.new(["https://user%40example:p%40ss@api.example/base/"])?
+        let resp = client.search(SearchOptions { query: "ubuntu" })?
+        assert resp.results.len() == 1u64
+        assert resp.endpoint == "https://api.example/base/"
+    }
+
+    // Redirect loop exceeds 3-hop limit
+    let h_loop = http.ClientHeaders.new()
+    h_loop.set("location", "/hop")?
+    let cfg_loop = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Any, 302u16, move h_loop, []))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg_loop) } {
+        let client = ApiBayClient.new(["https://api.example/base/"])?
+        let failed = try { let _ = client.search(SearchOptions { query: "ubuntu" })?; false } catch { AppError.EndpointPool { .. } => true, _ => false }
+        assert failed
+    }
+}
+
+test "security: credential redaction and plaintext HTTP loopback policy" {
+    let remote_http_creds = try { let _ = ApiBayClient.new(["http://user:secret@api.example/"])?; false } catch { _ => true }
+    assert remote_http_creds
+
+    let body_ok = std.bytes.of_str("[${fixture_raw_json()}]")
+    let h_ok = http.ClientHeaders.new()
+    h_ok.set("content-type", "application/json")?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/q.php" }, 200u16, move h_ok, move body_ok))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let client = ApiBayClient.new(["http://user:secret@127.0.0.1:8080/"])?
+        assert client.endpoints == ["http://127.0.0.1:8080/"]
+        let resp = client.search(SearchOptions { query: "ubuntu" })?
+        assert resp.endpoint == "http://127.0.0.1:8080/"
+    }
+
+    let huge_secret = "very-secret-${repeat_str("x", 5000u64)}"
+    let diag = safe_diagnostic("request failed for https://${huge_secret}@api.example/private/")
+    assert !diag.contains("very-secret")
+    let at_diag = safe_diagnostic("not-a-url https://user:p@ss@api.example/private/")
+    assert at_diag == "not-a-url https://api.example/private/"
+}
+
+test "endpoint pool failover, stickiness, and health probes" {
+    let h_ok = http.ClientHeaders.new()
+    h_ok.set("content-type", "application/json")?
+    let body_ok = std.bytes.of_str("[${fixture_raw_json()}]")
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Url { url: "https://down.example/q.php?q=ubuntu&cat=0" }, 503u16, "unavailable"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Url { url: "https://down.example/q.php?q=__node_pirate_healthcheck__&cat=0" }, 503u16, "unavailable"))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/q.php" }, 200u16, move h_ok, move body_ok))
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let client = ApiBayClient.new(["https://down.example/", "https://backup.example/"])?
+        let resp = client.search(SearchOptions { query: "ubuntu" })?
+        assert resp.endpoint == "https://backup.example/"
+        assert client.preferred_index == 1u64
+        assert resp.results.len() == 1u64
+
+        let health = client.health()
+        assert health.len() == 2u64
+        assert !health[0].ok
+        assert health[1].ok
+    }
+}
+
+test "partial failure preservation across composite categories and feed cache" {
+    let h1 = http.ClientHeaders.new()
+    h1.set("content-type", "application/json")?
+    let b1 = std.bytes.of_str("[${fixture_raw_json("10", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Movie A")}]")
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Target { target: "/q.php?q=test&cat=201" }, 200u16, move h1, move b1))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Target { target: "/q.php?q=test&cat=202" }, 502u16, "bad gateway"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/precompiled/data_top100_48h.json" }, 200u16, "[{\"id\":\"55\",\"name\":\"Fresh\",\"info_hash\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\",\"leechers\":\"1\",\"seeders\":\"99\",\"size\":\"1024\",\"num_files\":\"1\",\"username\":\"pub\",\"added\":\"1652877231\",\"status\":\"vip\",\"category\":\"201\"}]"))
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Prefix { prefix: "/precompiled/data_top100_recent.json" }, 503u16, "down"))
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let client = ApiBayClient.new(["https://api.example/"])?
+        let resp = client.search(SearchOptions { query: "test", category: [201u64, 202u64] })?
+        assert resp.partial
+        assert resp.failed_sources == 1u64
+        assert resp.results.len() == 1u64
+        assert resp.results[0].id == "10"
+
+        // Top day preserves partial result when recent feed fails
+        let top_resp = client.top(TopOptions { period: TopPeriod.Day, category: [0u64] })?
+        assert top_resp.partial
+        assert top_resp.failed_sources == 1u64
+        assert top_resp.results.len() == 1u64
+
+        // select_fastest pins healthy endpoint
+        let health = client.select_fastest()
+        assert health.len() == 1u64
+    }
+}

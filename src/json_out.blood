@@ -1,0 +1,452 @@
+namespace node_pirate;
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+fn push_json_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    push_json_str(mut out, key)
+    out.push_byte(58u8)
+}
+
+fn push_json_u64_array(mut out: std.bytes.Bytes, items: Vec<u64>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    for v in items {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_u64(v)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
+fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    for v in items {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_json_str(mut out, v)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+}
+
+fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+fn pretty_from_bytes(bytes: std.bytes.Bytes) -> str {
+    let raw = try { bytes.to_str()? } catch { std.Malformed { .. } => "{}" }
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+}
+
+fn push_torrent_json(
+    mut out: std.bytes.Bytes,
+    t: TorrentSummary,
+    include_magnet: bool,
+    trackers: Option<Vec<str>>,
+) {
+    out.push_byte(123u8)
+    push_json_key(mut out, "id", true)
+    push_json_str(mut out, t.id)
+    push_json_key(mut out, "name", false)
+    push_json_str(mut out, t.name)
+    push_json_key(mut out, "infoHash", false)
+    push_json_str(mut out, t.info_hash)
+    push_json_key(mut out, "leechers", false)
+    out.push_u64(t.leechers)
+    push_json_key(mut out, "seeders", false)
+    out.push_u64(t.seeders)
+    push_json_key(mut out, "size", false)
+    out.push_u64(t.size)
+    push_json_key(mut out, "fileCount", false)
+    out.push_u64(t.file_count)
+    push_json_key(mut out, "username", false)
+    push_json_str(mut out, t.username)
+    push_json_key(mut out, "addedAt", false)
+    push_json_str(mut out, format_iso8601(t.added_ms))
+    push_json_key(mut out, "status", false)
+    push_json_str(mut out, t.status)
+    push_json_key(mut out, "category", false)
+    out.push_u64(t.category)
+    if t.imdb_id is .Some(imdb) {
+        push_json_key(mut out, "imdbId", false)
+        push_json_str(mut out, imdb)
+    }
+    if include_magnet {
+        let mag = try { create_magnet_uri_for(t, trackers)? } catch { _ => "" }
+        push_json_key(mut out, "magnet", false)
+        push_json_str(mut out, mag)
+    }
+    out.push_byte(125u8)
+}
+
+fn push_details_json(
+    mut out: std.bytes.Bytes,
+    d: TorrentDetails,
+    include_magnet: bool,
+    trackers: Option<Vec<str>>,
+) {
+    let t = d.summary
+    out.push_byte(123u8)
+    push_json_key(mut out, "id", true)
+    push_json_str(mut out, t.id)
+    push_json_key(mut out, "name", false)
+    push_json_str(mut out, t.name)
+    push_json_key(mut out, "infoHash", false)
+    push_json_str(mut out, t.info_hash)
+    push_json_key(mut out, "leechers", false)
+    out.push_u64(t.leechers)
+    push_json_key(mut out, "seeders", false)
+    out.push_u64(t.seeders)
+    push_json_key(mut out, "size", false)
+    out.push_u64(t.size)
+    push_json_key(mut out, "fileCount", false)
+    out.push_u64(t.file_count)
+    push_json_key(mut out, "username", false)
+    push_json_str(mut out, t.username)
+    push_json_key(mut out, "addedAt", false)
+    push_json_str(mut out, format_iso8601(t.added_ms))
+    push_json_key(mut out, "status", false)
+    push_json_str(mut out, t.status)
+    push_json_key(mut out, "category", false)
+    out.push_u64(t.category)
+    if t.imdb_id is .Some(imdb) {
+        push_json_key(mut out, "imdbId", false)
+        push_json_str(mut out, imdb)
+    }
+    push_json_key(mut out, "description", false)
+    push_json_str(mut out, d.description)
+    if d.language is .Some(lang) {
+        push_json_key(mut out, "language", false)
+        out.push_u64(lang)
+    }
+    if d.text_language is .Some(tl) {
+        push_json_key(mut out, "textLanguage", false)
+        out.push_u64(tl)
+    }
+    if include_magnet {
+        let mag = try { create_magnet_uri_for(t, trackers)? } catch { _ => "" }
+        push_json_key(mut out, "magnet", false)
+        push_json_str(mut out, mag)
+    }
+    out.push_byte(125u8)
+}
+
+fn push_filters_json(mut out: std.bytes.Bytes, f: ResultFilters) {
+    out.push_byte(123u8)
+    let first = true
+    if f.min_files is .Some(v) {
+        push_json_key(mut out, "minFiles", first); first = false
+        out.push_u64(v)
+    }
+    if f.max_files is .Some(v) {
+        push_json_key(mut out, "maxFiles", first); first = false
+        out.push_u64(v)
+    }
+    if f.newer_than_iso is .Some(v) {
+        push_json_key(mut out, "newerThan", first); first = false
+        push_json_str(mut out, v)
+    }
+    if f.exclude_category is .Some(cats) {
+        push_json_key(mut out, "excludeCategory", first); first = false
+        if cats.len() == 1u64 {
+            out.push_u64(cats[0])
+        } else {
+            push_json_u64_array(mut out, cats)
+        }
+    }
+    if !f.include_any.is_empty() {
+        push_json_key(mut out, "includeAny", first); first = false
+        push_json_str_array(mut out, f.include_any)
+    }
+    if !f.include.is_empty() {
+        push_json_key(mut out, "include", first); first = false
+        push_json_str_array(mut out, f.include)
+    }
+    if !f.exclude.is_empty() {
+        push_json_key(mut out, "exclude", first); first = false
+        push_json_str_array(mut out, f.exclude)
+    }
+    if f.min_seeders is .Some(v) {
+        push_json_key(mut out, "minSeeders", first); first = false
+        out.push_u64(v)
+    }
+    if f.min_size is .Some(v) {
+        push_json_key(mut out, "minSize", first); first = false
+        out.push_u64(v)
+    }
+    if f.max_size is .Some(v) {
+        push_json_key(mut out, "maxSize", first); first = false
+        out.push_u64(v)
+    }
+    if !f.exclude_uploader.is_empty() {
+        push_json_key(mut out, "excludeUploader", first); first = false
+        push_json_str_array(mut out, f.exclude_uploader)
+    }
+    if f.uploader is .Some(v) {
+        push_json_key(mut out, "uploader", first); first = false
+        push_json_str(mut out, v)
+    }
+    if f.trusted {
+        push_json_key(mut out, "trusted", first); first = false
+        push_json_bool(mut out, true)
+    }
+    if f.after is .Some(v) {
+        push_json_key(mut out, "after", first); first = false
+        push_json_str(mut out, v)
+    }
+    if f.before is .Some(v) {
+        push_json_key(mut out, "before", first); first = false
+        push_json_str(mut out, v)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn json_torrent_line(t: TorrentSummary, include_magnet: bool, trackers: Option<Vec<str>>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_torrent_json(mut out, t, include_magnet, trackers)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn json_search_output(
+    mode: str,
+    query_opt: Option<str>,
+    period_opt: Option<TopPeriod>,
+    category: Vec<u64>,
+    sort: SortOrder,
+    reverse: bool,
+    limit: u64,
+    offset: u64,
+    filters: ResultFilters,
+    response: SearchResponse,
+    include_magnet: bool,
+    trackers: Option<Vec<str>>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(123u8)
+
+    // request
+    push_json_key(mut out, "request", true)
+    out.push_byte(123u8)
+    push_json_key(mut out, "mode", true)
+    push_json_str(mut out, mode)
+    if query_opt is .Some(q) {
+        push_json_key(mut out, "query", false)
+        push_json_str(mut out, q)
+    }
+    if period_opt is .Some(p) {
+        push_json_key(mut out, "period", false)
+        push_json_str(mut out, top_period_name(p))
+    }
+    push_json_key(mut out, "category", false)
+    push_json_u64_array(mut out, category)
+    push_json_key(mut out, "sort", false)
+    push_json_str(mut out, sort_order_name(sort))
+    push_json_key(mut out, "direction", false)
+    push_json_str(mut out, sort_direction_name(sort_direction(sort, reverse)))
+    push_json_key(mut out, "reverse", false)
+    push_json_bool(mut out, reverse)
+    push_json_key(mut out, "limit", false)
+    out.push_u64(limit)
+    if offset > 0u64 || mode == "filter" {
+        push_json_key(mut out, "offset", false)
+        out.push_u64(offset)
+    }
+    if filters.is_active() || mode == "filter" {
+        push_json_key(mut out, "filters", false)
+        push_filters_json(mut out, filters)
+    }
+    out.push_byte(125u8)
+
+    // response fields
+    let avail = response.available_results
+    push_json_key(mut out, "endpoint", false)
+    push_json_str(mut out, response.endpoint)
+    push_json_key(mut out, "resultCount", false)
+    out.push_u64(response.results.len())
+    push_json_key(mut out, "availableResults", false)
+    out.push_u64(avail)
+    if response.offset > 0u64 {
+        push_json_key(mut out, "offset", false)
+        out.push_u64(response.offset)
+    }
+    if response.has_unfiltered {
+        push_json_key(mut out, "unfilteredResults", false)
+        out.push_u64(response.unfiltered_results)
+        push_json_key(mut out, "filteredOut", false)
+        let filt_out = if response.unfiltered_results >= avail { response.unfiltered_results - avail } else { 0u64 }
+        out.push_u64(filt_out)
+    }
+    push_json_key(mut out, "truncated", false)
+    push_json_bool(mut out, response.results.len() < avail)
+    if response.partial {
+        push_json_key(mut out, "partial", false)
+        push_json_bool(mut out, true)
+        push_json_key(mut out, "failedSources", false)
+        let fs = if response.failed_sources > 0u64 { response.failed_sources } else { 1u64 }
+        out.push_u64(fs)
+    }
+    push_json_key(mut out, "results", false)
+    out.push_byte(91u8)
+    let ri: u64 = 0u64
+    for row in response.results {
+        if ri > 0u64 { out.push_byte(44u8) }
+        push_torrent_json(mut out, row, include_magnet, trackers)
+        ri = ri + 1u64
+    }
+    out.push_byte(93u8)
+
+    if period_opt is .Some(p) {
+        push_json_key(mut out, "period", false)
+        push_json_str(mut out, top_period_name(p))
+    }
+
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_details_output(resp: DetailsResponse, include_magnet: bool, trackers: Option<Vec<str>>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    push_json_key(mut out, "endpoint", true)
+    push_json_str(mut out, resp.endpoint)
+    push_json_key(mut out, "torrent", false)
+    push_details_json(mut out, resp.torrent, include_magnet, trackers)
+    push_json_key(mut out, "imdbUrl", false)
+    push_json_str(mut out, create_imdb_url(resp.torrent.summary.name, resp.torrent.summary.imdb_id))
+    push_json_key(mut out, "imdbSearchUrl", false)
+    push_json_str(mut out, create_imdb_search_url(resp.torrent.summary.name))
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_endpoints_output(health: Vec<EndpointHealth>) -> str {
+    let available: u64 = 0u64
+    for h in health {
+        if h.ok { available = available + 1u64 }
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(123u8)
+    push_json_key(mut out, "available", true)
+    out.push_u64(available)
+    push_json_key(mut out, "total", false)
+    out.push_u64(health.len())
+    push_json_key(mut out, "endpoints", false)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    for h in health {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
+        push_json_key(mut out, "url", true)
+        push_json_str(mut out, h.url)
+        push_json_key(mut out, "ok", false)
+        push_json_bool(mut out, h.ok)
+        push_json_key(mut out, "latencyMs", false)
+        out.push_u64(h.latency_ms)
+        if h.error is .Some(err) {
+            push_json_key(mut out, "error", false)
+            push_json_str(mut out, err)
+        }
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_categories_output() -> str {
+    let groups = category_groups()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    for g in groups {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
+        push_json_key(mut out, "name", true)
+        push_json_str(mut out, g.name)
+        push_json_key(mut out, "ids", false)
+        push_json_u64_array(mut out, g.ids)
+        push_json_key(mut out, "description", false)
+        push_json_str(mut out, g.description)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_config_output(cfg: ResolvedConfig) -> str {
+    let redacted: Vec<str> = []
+    for ep in cfg.endpoints {
+        redacted.push(redact_endpoint(ep))
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    push_json_key(mut out, "endpoints", true)
+    push_json_str_array(mut out, redacted)
+    push_json_key(mut out, "requestTimeoutMs", false)
+    out.push_u64(cfg.request_timeout_ms)
+    push_json_key(mut out, "configPath", false)
+    push_json_str(mut out, cfg.config_path)
+    push_json_key(mut out, "endpointSource", false)
+    push_json_str(mut out, config_source_name(cfg.endpoint_source))
+    push_json_key(mut out, "timeoutSource", false)
+    push_json_str(mut out, config_source_name(cfg.timeout_source))
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_config_init_output(created: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(123u8)
+    push_json_key(mut out, "created", true)
+    push_json_str(mut out, created)
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}
+
+pub fn json_error_output(err: AppError) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(123u8)
+    match err {
+        AppError.EndpointPool { operation, failures, text } => {
+            push_json_key(mut out, "error", true)
+            push_json_str(mut out, sanitize_single_line(text))
+            push_json_key(mut out, "code", false)
+            push_json_str(mut out, "ENDPOINT_POOL_FAILURE")
+            push_json_key(mut out, "operation", false)
+            push_json_str(mut out, operation)
+            push_json_key(mut out, "failures", false)
+            out.push_byte(91u8)
+            let i: u64 = 0u64
+            for f in failures {
+                if i > 0u64 { out.push_byte(44u8) }
+                out.push_byte(123u8)
+                push_json_key(mut out, "endpoint", true)
+                push_json_str(mut out, f.endpoint)
+                push_json_key(mut out, "error", false)
+                push_json_str(mut out, f.error)
+                out.push_byte(125u8)
+                i = i + 1u64
+            }
+            out.push_byte(93u8)
+        }
+        AppError.Cli { text, code, .. } => {
+            push_json_key(mut out, "error", true)
+            push_json_str(mut out, sanitize_single_line(text))
+            push_json_key(mut out, "code", false)
+            push_json_str(mut out, code)
+        }
+        AppError.Message { text } => {
+            push_json_key(mut out, "error", true)
+            push_json_str(mut out, sanitize_single_line(text))
+        }
+    }
+    out.push_byte(125u8)
+    pretty_from_bytes(out)
+}

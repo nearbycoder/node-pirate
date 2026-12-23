@@ -1,0 +1,61 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show)
+pub struct EndpointFailure {
+    pub endpoint: str,
+    pub error: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AppError {
+    Message { text: str },
+    Cli { text: str, code: str, exit_code: u8 },
+    EndpointPool {
+        operation: str,
+        failures: Vec<EndpointFailure>,
+        text: str,
+    },
+}
+
+pub fn app_error(text: str) -> AppError {
+    AppError.Message { text: text.clone() }
+}
+
+pub fn cli_error(text: str, code: str, exit_code: u8 = 1u8) -> AppError {
+    AppError.Cli { text: text.clone(), code: code.clone(), exit_code }
+}
+
+pub fn endpoint_pool_error(operation: str, move failures: Vec<EndpointFailure>) -> AppError {
+    let safe_failures: Vec<EndpointFailure> = []
+    let summary = std.bytes.Bytes.new()
+    summary.push_str(operation)
+    summary.push_str(" failed on every configured endpoint: ")
+    let idx: u64 = 0u64
+    for f in failures {
+        let ep = redact_endpoint(f.endpoint)
+        let err = safe_diagnostic(f.error)
+        if idx > 0u64 {
+            summary.push_str("; ")
+        }
+        summary.push_str(ep)
+        summary.push_str(" (")
+        summary.push_str(err)
+        summary.push_str(")")
+        safe_failures.push(EndpointFailure { endpoint: ep, error: err })
+        idx = idx + 1u64
+    }
+    let text = try { summary.to_str()? } catch { std.Malformed { .. } => "endpoint pool failed" }
+    AppError.EndpointPool {
+        operation: operation.clone(),
+        failures: move safe_failures,
+        text,
+    }
+}
+
+pub fn AppError.message(err: AppError) -> str {
+    match err {
+        AppError.Message { text } => text.clone(),
+        AppError.Cli { text, .. } => text.clone(),
+        AppError.EndpointPool { text, .. } => text.clone(),
+    }
+}

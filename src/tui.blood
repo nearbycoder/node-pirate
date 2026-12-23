@@ -1,0 +1,1772 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TuiView {
+    All,
+    Day,
+    Week,
+    Search,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ModalMode {
+    None,
+    Details,
+    Help,
+    Proxies,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FocusZone {
+    Query,
+    Tabs,
+    Header,
+    Results,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum StatusTone {
+    Normal,
+    Success,
+    Warn,
+    Error,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TuiOptions {
+    pub initial_query: Option<str> = .None,
+    pub initial_view: TuiView = TuiView.All,
+    pub initial_category: Vec<u64> = [0u64],
+    pub initial_sort: SortOrder = SortOrder.Seeders,
+    pub initial_reverse: bool = false,
+    pub filters: ResultFilters = ResultFilters {},
+    pub trackers: Option<Vec<str>> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub enum TuiMsg {
+    SwitchView { view: TuiView },
+    CycleCategory { dir: i8 },
+    SelectSort { sort: SortOrder, toggle: bool },
+    SelectRow { index: u64 },
+    OpenRow { index: u64 },
+    OpenDetails,
+    OpenHelp,
+    OpenProxies,
+    CloseModal,
+    CopyMagnet,
+    ShowMagnet,
+    CopyImdb,
+    ToggleTrusted,
+    Refresh,
+    ProbeProxies,
+    SelectFastestProxy,
+    PinProxy { index: u64 },
+    FocusQuery,
+    Quit,
+    // Async worker responses
+    FeedLoaded {
+        req_id: u64,
+        view: TuiView,
+        response: SearchResponse,
+        stats: Vec<EndpointStats>,
+        preferred_index: u64,
+    },
+    FeedFailed {
+        req_id: u64,
+        error: str,
+        stats: Vec<EndpointStats>,
+    },
+    DetailsLoaded {
+        req_id: u64,
+        torrent_id: str,
+        details: DetailsResponse,
+        stats: Vec<EndpointStats>,
+    },
+    DetailsFailed {
+        req_id: u64,
+        torrent_id: str,
+        error: str,
+    },
+    ProxiesProbed {
+        health: Vec<EndpointHealth>,
+        stats: Vec<EndpointStats>,
+        preferred_index: u64,
+        pinned_fastest: bool,
+    },
+}
+
+@derive(std.Eq, std.Show)
+pub enum WorkerJob {
+    Search {
+        req_id: u64,
+        query: str,
+        category: Vec<u64>,
+        sort: SortOrder,
+        reverse: bool,
+        limit: u64,
+    },
+    Top {
+        req_id: u64,
+        period: TopPeriod,
+        category: Vec<u64>,
+        sort: SortOrder,
+        reverse: bool,
+        limit: u64,
+        refresh: bool,
+    },
+    Details {
+        req_id: u64,
+        torrent_id: str,
+    },
+    ProbeProxies {
+        select_fastest: bool,
+    },
+    PinProxy {
+        index: u64,
+    },
+}
+
+pub struct TuiState {
+    pub input: tui.TextInputState,
+    pub category_cycle: Vec<(str, Vec<u64>)>,
+    pub category_index: u64,
+    pub sort: SortOrder,
+    pub sort_reversed: bool,
+    pub active_view: TuiView,
+    pub focus: FocusZone,
+    pub modal: ModalMode,
+    pub modal_action_idx: u64,
+    pub modal_scroll_y: u32,
+    pub torrents: Vec<TorrentSummary>,
+    pub selected_index: u64,
+    pub list_scroll_y: u64,
+    pub last_list_height: u64,
+    pub last_cols: u16,
+    pub last_rows: u16,
+    pub modal_torrent: Option<TorrentSummary>,
+    pub modal_body: str,
+    pub modal_magnet: Option<str>,
+    pub status_text: str,
+    pub status_tone: StatusTone,
+    pub loading: bool,
+    pub active_req_id: u64,
+    pub active_details_req_id: u64,
+    pub filters: ResultFilters,
+    pub trackers: Option<Vec<str>>,
+    // Proxy pool state
+    pub endpoints: Vec<str>,
+    pub endpoint_stats: Vec<EndpointStats>,
+    pub endpoint_health: Vec<EndpointHealth>,
+    pub preferred_index: u64,
+    pub proxy_selected_index: u64,
+    pub probing_proxies: bool,
+    // Pending outbound jobs (drained into channel by live loop, or inspected by tests)
+    pub pending_jobs: Vec<WorkerJob>,
+    // Clipboard integration
+    pub emit_osc52: bool,
+    pub mux: terminal.Mux,
+    pub last_copied: Option<str>,
+}
+
+fn build_category_cycle(requested: Vec<u64>) -> (Vec<(str, Vec<u64>)>, u64) {
+    let cycle: Vec<(str, Vec<u64>)> = []
+    let matched_idx: Option<u64> = .None
+    let groups = category_groups()
+    let i: u64 = 0u64
+    for g in groups {
+        let label = if g.name == "video" { "video (all)" } else { g.name.clone() }
+        if matched_idx.is_none() && category_filters_equal(g.ids, requested) {
+            matched_idx = .Some(i)
+        }
+        cycle.push((label, g.ids.clone()))
+        i = i + 1u64
+    }
+    match matched_idx {
+        .Some(idx) => (cycle, idx),
+        .None => {
+            let parts: Vec<str> = []
+            for id in requested { parts.push("${id}") }
+            let custom_label = "category ${std.text.join(parts, ",")}"
+            let idx = cycle.len()
+            cycle.push((custom_label, requested.clone()))
+            (cycle, idx)
+        }
+    }
+}
+
+pub fn TuiState.new(
+    endpoints: Vec<str>,
+    options: TuiOptions = TuiOptions {},
+    emit_osc52: bool = false,
+    mux: terminal.Mux = terminal.Mux.None,
+) -> TuiState {
+    let init_cat: Vec<u64> = if options.initial_category.is_empty() { [0u64] } else { options.initial_category.clone() }
+    let (cycle, cat_idx) = build_category_cycle(init_cat)
+    let input = tui.TextInputState.single_line()
+    let has_query = false
+    if options.initial_query is .Some(q) {
+        let trimmed = q.trim()
+        if !trimmed.is_empty() {
+            input.set_text(trimmed)
+            has_query = true
+        }
+    }
+    let stats: Vec<EndpointStats> = []
+    for ep in endpoints {
+        stats.push(EndpointStats { endpoint: redact_endpoint(ep) })
+    }
+    let pub_eps: Vec<str> = []
+    for ep in endpoints {
+        pub_eps.push(redact_endpoint(ep))
+    }
+
+    let state = TuiState {
+        input,
+        category_cycle: move cycle,
+        category_index: cat_idx,
+        sort: options.initial_sort,
+        sort_reversed: options.initial_reverse,
+        active_view: options.initial_view,
+        focus: if options.initial_view == TuiView.Search && !has_query { FocusZone.Query } else { FocusZone.Results },
+        modal: ModalMode.None,
+        modal_action_idx: 0u64,
+        modal_scroll_y: 0u32,
+        torrents: [],
+        selected_index: 0u64,
+        list_scroll_y: 0u64,
+        last_list_height: 12u64,
+        last_cols: 100u16,
+        last_rows: 30u16,
+        modal_torrent: .None,
+        modal_body: "",
+        modal_magnet: .None,
+        status_text: "Tab cycle focus · Enter details · p proxies · t trusted · ? help · Esc quit",
+        status_tone: StatusTone.Normal,
+        loading: false,
+        active_req_id: 0u64,
+        active_details_req_id: 0u64,
+        filters: options.filters.clone(),
+        trackers: options.trackers.clone(),
+        endpoints: move pub_eps,
+        endpoint_stats: move stats,
+        endpoint_health: [],
+        preferred_index: 0u64,
+        proxy_selected_index: 0u64,
+        probing_proxies: false,
+        pending_jobs: [],
+        emit_osc52,
+        mux,
+        last_copied: .None,
+    }
+    // Schedule startup fetch
+    if state.active_view == TuiView.Search {
+        if has_query {
+            state.request_search()
+        } else {
+            state.focus = FocusZone.Query
+            state.set_status("Type a query and press Enter, or press 1/2/3 for rankings.", StatusTone.Normal)
+        }
+    } else {
+        state.request_top(false)
+    }
+    state
+}
+
+pub fn TuiState.set_status(mut s: TuiState, msg: str, tone: StatusTone) {
+    s.status_text = sanitize_single_line(msg)
+    s.status_tone = tone
+}
+
+pub fn TuiState.current_category_label(s: TuiState) -> str {
+    if s.category_index < s.category_cycle.len() {
+        s.category_cycle[s.category_index].0.clone()
+    } else {
+        "all"
+    }
+}
+
+pub fn TuiState.current_category_ids(s: TuiState) -> Vec<u64> {
+    if s.category_index < s.category_cycle.len() {
+        s.category_cycle[s.category_index].1.clone()
+    } else {
+        [0u64]
+    }
+}
+
+pub fn TuiState.selected_torrent(s: TuiState) -> Option<TorrentSummary> {
+    if s.modal == ModalMode.Details {
+        if s.modal_torrent is .Some(t) {
+            return .Some(t.clone())
+        }
+    }
+    if s.selected_index < s.torrents.len() {
+        return .Some(s.torrents[s.selected_index].clone())
+    }
+    .None
+}
+
+pub fn TuiState.request_search(mut s: TuiState) {
+    let q = s.input.text().trim()
+    s.active_view = TuiView.Search
+    if q.is_empty() {
+        s.loading = false
+        s.focus = FocusZone.Query
+        s.set_status("Enter a search query first.", StatusTone.Error)
+        return
+    }
+    s.active_req_id = s.active_req_id + 1u64
+    s.loading = true
+    let ep_word = if s.endpoints.len() == 1u64 { "endpoint" } else { "endpoints" }
+    s.set_status("Searching ${s.endpoints.len()} ${ep_word}…", StatusTone.Normal)
+    let limit: u64 = if s.filters.is_active() { 0u64 } else { 100u64 }
+    s.pending_jobs.push(WorkerJob.Search {
+        req_id: s.active_req_id,
+        query: q,
+        category: s.current_category_ids(),
+        sort: s.sort,
+        reverse: s.sort_reversed,
+        limit,
+    })
+}
+
+pub fn TuiState.request_top(mut s: TuiState, refresh: bool) {
+    let period = match s.active_view {
+        TuiView.Day => TopPeriod.Day,
+        TuiView.Week => TopPeriod.Week,
+        TuiView.All => TopPeriod.All,
+        TuiView.Search => TopPeriod.All,
+    }
+    s.active_req_id = s.active_req_id + 1u64
+    s.loading = true
+    let label = match period {
+        TopPeriod.Day => "Loading top downloads from the last 24 hours…",
+        TopPeriod.Week => "Loading top downloads from the last 7 days…",
+        TopPeriod.All => "Loading all available rankings…",
+    }
+    s.set_status(label, StatusTone.Normal)
+    let limit: u64 = if s.filters.is_active() { 0u64 } else { 500u64 }
+    s.pending_jobs.push(WorkerJob.Top {
+        req_id: s.active_req_id,
+        period,
+        category: s.current_category_ids(),
+        sort: s.sort,
+        reverse: s.sort_reversed,
+        limit,
+        refresh,
+    })
+}
+
+pub fn TuiState.reload(mut s: TuiState, refresh: bool) {
+    if s.active_view == TuiView.Search {
+        s.request_search()
+    } else {
+        s.request_top(refresh)
+    }
+}
+
+fn TuiState.ensure_selection_visible(mut s: TuiState) {
+    if s.torrents.is_empty() {
+        s.selected_index = 0u64
+        s.list_scroll_y = 0u64
+        return
+    }
+    if s.selected_index >= s.torrents.len() {
+        s.selected_index = s.torrents.len() - 1u64
+    }
+    let vh = if s.last_list_height > 0u64 { s.last_list_height } else { 10u64 }
+    if s.selected_index < s.list_scroll_y {
+        s.list_scroll_y = s.selected_index
+    } else if s.selected_index >= s.list_scroll_y + vh {
+        s.list_scroll_y = s.selected_index + 1u64 - vh
+    }
+}
+
+fn TuiState.sort_current_results(mut s: TuiState) {
+    let selected_hash: Option<str> = match s.selected_torrent() {
+        .Some(t) => .Some(t.info_hash),
+        .None => .None,
+    }
+    s.torrents = sort_torrents(s.torrents, s.sort, s.sort_reversed)
+    if selected_hash is .Some(h) {
+        let i: u64 = 0u64
+        while i < s.torrents.len() {
+            if s.torrents[i].info_hash == h {
+                s.selected_index = i
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    s.ensure_selection_visible()
+}
+
+fn TuiState.select_sort(mut s: TuiState, next_sort: SortOrder, toggle_current: bool, hint: str) {
+    if next_sort == s.sort && toggle_current {
+        s.sort_reversed = !s.sort_reversed
+    } else if next_sort != s.sort {
+        s.sort = next_sort
+        s.sort_reversed = false
+    }
+    s.sort_current_results()
+    let dir_word = match sort_direction(s.sort, s.sort_reversed) {
+        SortDirection.Asc => "ascending",
+        SortDirection.Desc => "descending",
+    }
+    let suffix = if hint.is_empty() { "" } else { " ${hint}" }
+    s.set_status("Sorted by ${sort_order_name(s.sort)} ${dir_word}.${suffix}", StatusTone.Normal)
+}
+
+fn TuiState.visible_sort_cols(s: TuiState) -> Vec<SortOrder> {
+    let w: u64 = if s.last_cols > 6u16 { (s.last_cols - 6u16).to_u64() } else { 24u64 }
+    result_sort_columns(w)
+}
+
+fn TuiState.cycle_sort(mut s: TuiState, dir: i8) {
+    let vis = s.visible_sort_cols()
+    if vis.is_empty() { return }
+    let idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < vis.len() {
+        if vis[i] == s.sort {
+            idx = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let next_idx: u64 = match idx {
+        .None => if dir >= 0i8 { 0u64 } else { vis.len() - 1u64 },
+        .Some(cur) => {
+            if dir >= 0i8 {
+                (cur + 1u64) % vis.len()
+            } else if cur == 0u64 {
+                vis.len() - 1u64
+            } else {
+                cur - 1u64
+            }
+        }
+    }
+    s.select_sort(vis[next_idx], false, "Shift+S reverses it.")
+}
+
+fn TuiState.copy_to_clipboard(mut s: TuiState, text: str) -> bool needs { std.sys.Stdio } {
+    s.last_copied = .Some(text.clone())
+    if !s.emit_osc52 {
+        return true
+    }
+    let seq = terminal.clip_seq_for(text, s.mux)
+    if seq.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(seq)
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn TuiState.open_details_for(mut s: TuiState, torrent: TorrentSummary) {
+    s.active_details_req_id = s.active_details_req_id + 1u64
+    s.modal = ModalMode.Details
+    s.modal_action_idx = 0u64
+    s.modal_scroll_y = 0u32
+    s.modal_torrent = .Some(torrent.clone())
+    s.modal_magnet = .None
+    s.modal_body = "Loading full details…"
+    s.set_status("Loading details for ${torrent.id}…", StatusTone.Normal)
+    s.pending_jobs.push(WorkerJob.Details {
+        req_id: s.active_details_req_id,
+        torrent_id: torrent.id.clone(),
+    })
+}
+
+fn TuiState.open_help(mut s: TuiState) {
+    s.modal = ModalMode.Help
+    s.modal_scroll_y = 0u32
+    s.set_status("Help open. Use ↑/↓ or mouse wheel to scroll; q/Esc closes it.", StatusTone.Normal)
+}
+
+fn TuiState.open_proxies(mut s: TuiState) {
+    s.modal = ModalMode.Proxies
+    s.modal_scroll_y = 0u32
+    s.proxy_selected_index = s.preferred_index
+    s.set_status("Proxy pool · Enter pins mirror · r probes all · f selects fastest · Esc closes", StatusTone.Normal)
+}
+
+fn TuiState.close_modal(mut s: TuiState) {
+    let prev = s.modal
+    s.modal = ModalMode.None
+    s.modal_torrent = .None
+    s.modal_magnet = .None
+    s.modal_scroll_y = 0u32
+    s.active_details_req_id = s.active_details_req_id + 1u64
+    let msg = match prev {
+        ModalMode.Help => "Help closed.",
+        ModalMode.Proxies => "Proxy pool closed.",
+        _ => "Details closed.",
+    }
+    s.set_status(msg, StatusTone.Normal)
+}
+
+fn TuiState.copy_selected_magnet(mut s: TuiState) needs { std.sys.Stdio } {
+    let torrent = match s.selected_torrent() {
+        .Some(t) => t,
+        .None => {
+            s.set_status("Select a torrent before copying its magnet link.", StatusTone.Error)
+            return
+        }
+    }
+    let mag = try { create_magnet_uri_for(torrent, s.trackers)? } catch {
+        e => {
+            s.set_status(e.message(), StatusTone.Error)
+            return
+        }
+    }
+    if s.copy_to_clipboard(mag.clone()) {
+        s.set_status("Magnet link copied to the terminal clipboard.", StatusTone.Success)
+    } else {
+        s.show_selected_magnet()
+    }
+}
+
+fn TuiState.show_selected_magnet(mut s: TuiState) {
+    let torrent = match s.selected_torrent() {
+        .Some(t) => t,
+        .None => {
+            s.set_status("Select a torrent before showing its magnet link.", StatusTone.Error)
+            return
+        }
+    }
+    let mag = try { create_magnet_uri_for(torrent, s.trackers)? } catch {
+        e => {
+            s.set_status(e.message(), StatusTone.Error)
+            return
+        }
+    }
+    s.modal = ModalMode.Details
+    s.modal_torrent = .Some(torrent)
+    s.modal_magnet = .Some(mag)
+    s.modal_body = "Magnet link shown below; nothing was opened."
+    s.modal_scroll_y = 0u32
+    s.set_status("Magnet link shown in the details modal; nothing was opened.", StatusTone.Normal)
+}
+
+fn TuiState.copy_imdb_link(mut s: TuiState) needs { std.sys.Stdio } {
+    let torrent = match s.selected_torrent() {
+        .Some(t) => t,
+        .None => {
+            s.set_status("Select a torrent before copying its IMDb link.", StatusTone.Error)
+            return
+        }
+    }
+    let url = create_imdb_search_url(torrent.name)
+    if s.copy_to_clipboard(url.clone()) {
+        s.set_status("IMDb search link copied to the terminal clipboard.", StatusTone.Success)
+    } else {
+        s.modal_body = "IMDb link shown below because clipboard access is unavailable."
+        s.set_status("IMDb search link shown in the details modal.", StatusTone.Normal)
+    }
+}
+
+pub fn handle_tui_msg(mut s: TuiState, move msg: TuiMsg) -> tui.Action needs { std.sys.Stdio } {
+    match move msg {
+        TuiMsg.Quit => return tui.Action.Quit,
+        TuiMsg.FocusQuery => {
+            s.modal = ModalMode.None
+            s.focus = FocusZone.Query
+            s.set_status("Search input focused. Type query and press Enter; Esc quits.", StatusTone.Normal)
+        }
+        TuiMsg.SwitchView { view } => {
+            s.modal = ModalMode.None
+            s.active_view = view
+            if view == TuiView.Search {
+                s.loading = false
+                s.active_req_id = s.active_req_id + 1u64
+                s.focus = FocusZone.Query
+                s.set_status("Type a query and press Enter, or switch to All / Top 24h / Top week.", StatusTone.Normal)
+            } else {
+                s.focus = FocusZone.Results
+                s.request_top(false)
+            }
+        }
+        TuiMsg.CycleCategory { dir } => {
+            let n = s.category_cycle.len()
+            if n > 0u64 {
+                if dir >= 0i8 {
+                    s.category_index = (s.category_index + 1u64) % n
+                } else if s.category_index == 0u64 {
+                    s.category_index = n - 1u64
+                } else {
+                    s.category_index = s.category_index - 1u64
+                }
+                s.reload(false)
+            }
+        }
+        TuiMsg.SelectSort { sort, toggle } => {
+            s.select_sort(sort, toggle, "Click again or press Shift+S to reverse.")
+        }
+        TuiMsg.SelectRow { index } => {
+            if index < s.torrents.len() {
+                s.selected_index = index
+                s.focus = FocusZone.Results
+                s.ensure_selection_visible()
+            }
+        }
+        TuiMsg.OpenRow { index } => {
+            if index < s.torrents.len() {
+                s.selected_index = index
+                s.focus = FocusZone.Results
+                s.ensure_selection_visible()
+                let t = s.torrents[index].clone()
+                s.open_details_for(t)
+            }
+        }
+        TuiMsg.OpenDetails => {
+            if s.selected_torrent() is .Some(t) {
+                s.open_details_for(t)
+            }
+        }
+        TuiMsg.OpenHelp => s.open_help(),
+        TuiMsg.OpenProxies => s.open_proxies(),
+        TuiMsg.CloseModal => s.close_modal(),
+        TuiMsg.CopyMagnet => s.copy_selected_magnet(),
+        TuiMsg.ShowMagnet => s.show_selected_magnet(),
+        TuiMsg.CopyImdb => s.copy_imdb_link(),
+        TuiMsg.ToggleTrusted => {
+            s.filters.trusted = !s.filters.trusted
+            let state_word = if s.filters.trusted { "enabled" } else { "disabled" }
+            s.set_status("Trusted/VIP filter ${state_word}. Reloading…", StatusTone.Normal)
+            s.reload(false)
+        }
+        TuiMsg.Refresh => s.reload(true),
+        TuiMsg.ProbeProxies => {
+            s.probing_proxies = true
+            s.set_status("Probing all ${s.endpoints.len()} configured proxies…", StatusTone.Normal)
+            s.pending_jobs.push(WorkerJob.ProbeProxies { select_fastest: false })
+        }
+        TuiMsg.SelectFastestProxy => {
+            s.probing_proxies = true
+            s.set_status("Benchmarking proxies to select fastest healthy mirror…", StatusTone.Normal)
+            s.pending_jobs.push(WorkerJob.ProbeProxies { select_fastest: true })
+        }
+        TuiMsg.PinProxy { index } => {
+            if index < s.endpoints.len() {
+                s.preferred_index = index
+                s.proxy_selected_index = index
+                s.pending_jobs.push(WorkerJob.PinProxy { index })
+                let host = endpoint_host_display(s.endpoints[index])
+                s.set_status("Pinned preferred proxy: ${host}. Press r to refresh.", StatusTone.Success)
+            }
+        }
+        TuiMsg.FeedLoaded { req_id, view, response, stats, preferred_index } => {
+            s.endpoint_stats = move stats
+            s.preferred_index = preferred_index
+            if req_id != s.active_req_id || view != s.active_view {
+                return tui.Action.None
+            }
+            s.loading = false
+            let max_cap: u64 = if view == TuiView.Search { 100u64 } else { 500u64 }
+            let resp = if s.filters.is_active() {
+                filter_response(response, s.filters, max_cap, 0u64)
+            } else {
+                response
+            }
+            s.torrents = sort_torrents(resp.results, s.sort, s.sort_reversed)
+            s.selected_index = 0u64
+            s.list_scroll_y = 0u64
+            if !s.torrents.is_empty() && s.modal == ModalMode.None {
+                let keep_query = s.focus == FocusZone.Query && !s.input.text().trim().is_empty() && view != TuiView.Search
+                if !keep_query {
+                    s.focus = FocusZone.Results
+                }
+            }
+            let avail = resp.available_results
+            let count_str = if avail > s.torrents.len() { "${s.torrents.len()} of ${avail}" } else { "${s.torrents.len()}" }
+            let kind_word = if view == TuiView.Search {
+                if avail == 1u64 { "result" } else { "results" }
+            } else {
+                if avail == 1u64 { "top download" } else { "top downloads" }
+            }
+            let host = endpoint_host_display(resp.endpoint)
+            let filter_suffix = if s.filters.is_active() {
+                let hidden = if resp.unfiltered_results >= avail { resp.unfiltered_results - avail } else { 0u64 }
+                " · filters active: ${hidden} hidden"
+            } else {
+                ""
+            }
+            let partial_suffix = if resp.partial {
+                let fs = if resp.failed_sources > 0u64 { resp.failed_sources } else { 1u64 }
+                let sw = if fs == 1u64 { "source" } else { "sources" }
+                " · partial: ${fs} ${sw} unavailable"
+            } else {
+                ""
+            }
+            let tone = if resp.partial { StatusTone.Warn } else { StatusTone.Normal }
+            s.set_status("${count_str} ${kind_word} via ${host}${filter_suffix}${partial_suffix}", tone)
+        }
+        TuiMsg.FeedFailed { req_id, error, stats } => {
+            s.endpoint_stats = move stats
+            if req_id != s.active_req_id {
+                return tui.Action.None
+            }
+            s.loading = false
+            s.set_status(error, StatusTone.Error)
+        }
+        TuiMsg.DetailsLoaded { req_id, torrent_id, details, stats } => {
+            s.endpoint_stats = move stats
+            if req_id != s.active_details_req_id || s.modal != ModalMode.Details {
+                return tui.Action.None
+            }
+            let matches_open = match s.modal_torrent {
+                .Some(cur) => cur.id == torrent_id,
+                .None => false,
+            }
+            if !matches_open {
+                return tui.Action.None
+            }
+            s.modal_torrent = .Some(details.torrent.summary.clone())
+            s.modal_body = if details.torrent.description.is_empty() { "No description." } else { details.torrent.description.clone() }
+            let host = endpoint_host_display(details.endpoint)
+            s.set_status("Details via ${host}", StatusTone.Normal)
+        }
+        TuiMsg.DetailsFailed { req_id, torrent_id, error } => {
+            if req_id != s.active_details_req_id || s.modal != ModalMode.Details {
+                return tui.Action.None
+            }
+            let matches_open = match s.modal_torrent {
+                .Some(cur) => cur.id == torrent_id,
+                .None => false,
+            }
+            if !matches_open {
+                return tui.Action.None
+            }
+            s.modal_body = "Could not load full details: ${error}"
+            s.set_status(error, StatusTone.Error)
+        }
+        TuiMsg.ProxiesProbed { health, stats, preferred_index, pinned_fastest } => {
+            s.probing_proxies = false
+            s.endpoint_stats = move stats
+            s.preferred_index = preferred_index
+            let ok_count: u64 = 0u64
+            for h in health {
+                if h.ok { ok_count = ok_count + 1u64 }
+            }
+            let total = health.len()
+            s.endpoint_health = move health
+            let tone = if ok_count == 0u64 { StatusTone.Error } else if ok_count < total { StatusTone.Warn } else { StatusTone.Success }
+            if pinned_fastest && ok_count > 0u64 {
+                let host = endpoint_host_display(s.endpoints[preferred_index])
+                s.set_status("Probed ${ok_count}/${total} proxies healthy · pinned fastest: ${host}", tone)
+            } else {
+                s.set_status("Probed ${ok_count}/${total} configured proxies healthy.", tone)
+            }
+        }
+    }
+    tui.Action.Redraw
+}
+
+pub fn handle_tui_event(mut s: TuiState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Stdio } {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return tui.Action.None
+            }
+            // Ctrl+C quits cleanly
+            if (mods & terminal.MOD_CTRL) != 0u8 && (code == 99u32 || code == 67u32) {
+                return tui.Action.Quit
+            }
+            return handle_key_press(mut s, code, mods)
+        }
+        terminal.Event.Paste { span } => {
+            if s.modal == ModalMode.None && s.focus == FocusZone.Query {
+                let start = span.off.to_u64()
+                let end = start + span.len.to_u64()
+                if end <= rx.len() {
+                    let slice = rx[start..end]
+                    let pasted = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => "" }
+                    if !pasted.is_empty() {
+                        let _ = s.input.paste(sanitize_single_line(pasted))
+                        return tui.Action.Redraw
+                    }
+                }
+            }
+            tui.Action.None
+        }
+        terminal.Event.Mouse { kind, button, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                if s.modal != ModalMode.None {
+                    s.modal_scroll_y = if s.modal_scroll_y >= 3u32 { s.modal_scroll_y - 3u32 } else { 0u32 }
+                    return tui.Action.Redraw
+                }
+                if !s.torrents.is_empty() {
+                    s.selected_index = if s.selected_index >= 3u64 { s.selected_index - 3u64 } else { 0u64 }
+                    s.ensure_selection_visible()
+                    return tui.Action.Redraw
+                }
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                if s.modal != ModalMode.None {
+                    s.modal_scroll_y = s.modal_scroll_y + 3u32
+                    return tui.Action.Redraw
+                }
+                if !s.torrents.is_empty() {
+                    let next = s.selected_index + 3u64
+                    s.selected_index = if next < s.torrents.len() { next } else { s.torrents.len() - 1u64 }
+                    s.ensure_selection_visible()
+                    return tui.Action.Redraw
+                }
+            } else if kind == terminal.MOUSE_PRESS && button == 2u8 && s.modal == ModalMode.None {
+                // Right-click anywhere in results copies selected magnet
+                if s.selected_torrent().is_some() {
+                    s.copy_selected_magnet()
+                    return tui.Action.Redraw
+                }
+            }
+            tui.Action.None
+        }
+        terminal.Event.Resize { cols, rows, .. } => {
+            s.last_cols = cols.to_u16()
+            s.last_rows = rows.to_u16()
+            s.ensure_selection_visible()
+            tui.Action.Redraw
+        }
+        _ => tui.Action.None,
+    }
+}
+
+fn handle_key_press(mut s: TuiState, code: u32, mods: u8) -> tui.Action needs { std.sys.Stdio } {
+    let shift = (mods & terminal.MOD_SHIFT) != 0u8
+
+    // Modal key handling
+    if s.modal != ModalMode.None {
+        if code == terminal.KEY_ESCAPE || code == 113u32 {
+            // Esc or 'q'
+            s.close_modal()
+            return tui.Action.Redraw
+        }
+        if s.modal == ModalMode.Help && code == 63u32 {
+            s.close_modal()
+            return tui.Action.Redraw
+        }
+        if s.modal == ModalMode.Proxies {
+            if code == 112u32 {
+                // 'p' toggles closed
+                s.close_modal()
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP || code == 107u32 {
+                if !s.endpoints.is_empty() {
+                    s.proxy_selected_index = if s.proxy_selected_index == 0u64 { s.endpoints.len() - 1u64 } else { s.proxy_selected_index - 1u64 }
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN || code == 106u32 {
+                if !s.endpoints.is_empty() {
+                    s.proxy_selected_index = (s.proxy_selected_index + 1u64) % s.endpoints.len()
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER || code == 32u32 {
+                return handle_tui_msg(mut s, TuiMsg.PinProxy { index: s.proxy_selected_index })
+            }
+            if code == 114u32 {
+                return handle_tui_msg(mut s, TuiMsg.ProbeProxies)
+            }
+            if code == 102u32 {
+                return handle_tui_msg(mut s, TuiMsg.SelectFastestProxy)
+            }
+            return tui.Action.None
+        }
+        if code == terminal.KEY_UP || code == 107u32 {
+            s.modal_scroll_y = if s.modal_scroll_y > 0u32 { s.modal_scroll_y - 1u32 } else { 0u32 }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_DOWN || code == 106u32 {
+            s.modal_scroll_y = s.modal_scroll_y + 1u32
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_PAGE_UP {
+            s.modal_scroll_y = if s.modal_scroll_y >= 8u32 { s.modal_scroll_y - 8u32 } else { 0u32 }
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_PAGE_DOWN {
+            s.modal_scroll_y = s.modal_scroll_y + 8u32
+            return tui.Action.Redraw
+        }
+        if s.modal == ModalMode.Details {
+            if code == terminal.KEY_TAB {
+                if shift {
+                    s.modal_action_idx = if s.modal_action_idx == 0u64 { 3u64 } else { s.modal_action_idx - 1u64 }
+                } else {
+                    s.modal_action_idx = (s.modal_action_idx + 1u64) % 4u64
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER || code == 32u32 {
+                if s.modal_action_idx == 0u64 { s.copy_selected_magnet() }
+                else if s.modal_action_idx == 1u64 { s.show_selected_magnet() }
+                else if s.modal_action_idx == 2u64 { s.copy_imdb_link() }
+                else { s.close_modal() }
+                return tui.Action.Redraw
+            }
+            if code == 109u32 { s.copy_selected_magnet(); return tui.Action.Redraw }
+            if code == 118u32 { s.show_selected_magnet(); return tui.Action.Redraw }
+            if code == 117u32 { s.copy_imdb_link(); return tui.Action.Redraw }
+        }
+        return tui.Action.None
+    }
+
+    // Global F1 or ? (outside query)
+    if code == terminal.KEY_F1 || (s.focus != FocusZone.Query && code == 63u32) {
+        s.open_help()
+        return tui.Action.Redraw
+    }
+
+    // Tab / Shift+Tab cycles focus zones
+    if code == terminal.KEY_TAB {
+        s.focus = cycle_focus_zone(s.focus, !s.torrents.is_empty(), if shift { -1i8 } else { 1i8 })
+        if s.focus == FocusZone.Header {
+            s.set_status("Sort header focused. Use ←/→ to choose column; Enter reverses it.", StatusTone.Normal)
+        }
+        return tui.Action.Redraw
+    }
+
+    // Query input focused
+    if s.focus == FocusZone.Query {
+        if code == terminal.KEY_ESCAPE {
+            return tui.Action.Quit
+        }
+        let act = s.input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+        match act {
+            tui.InputAction.Submit => {
+                s.request_search()
+                return tui.Action.Redraw
+            }
+            tui.InputAction.Cancel => return tui.Action.Quit,
+            tui.InputAction.Changed => return tui.Action.Redraw,
+            tui.InputAction.None => return tui.Action.None,
+        }
+    }
+
+    // Non-query key shortcuts
+    if code == terminal.KEY_ESCAPE || code == 113u32 {
+        return tui.Action.Quit
+    }
+    if code == 47u32 {
+        // '/' focuses query
+        s.focus = FocusZone.Query
+        s.set_status("Search input focused. Type query and press Enter; Tab leaves.", StatusTone.Normal)
+        return tui.Action.Redraw
+    }
+    if code == 114u32 {
+        // 'r' force refresh
+        s.reload(true)
+        return tui.Action.Redraw
+    }
+    if code == 112u32 {
+        // 'p' proxy manager
+        s.open_proxies()
+        return tui.Action.Redraw
+    }
+    if code == 116u32 {
+        // 't' toggle trusted filter
+        return handle_tui_msg(mut s, TuiMsg.ToggleTrusted)
+    }
+    if code == 99u32 || code == 67u32 {
+        // 'c' / 'Shift+C' cycle category
+        return handle_tui_msg(mut s, TuiMsg.CycleCategory { dir: if code == 67u32 || shift { -1i8 } else { 1i8 } })
+    }
+    if code == 115u32 || code == 83u32 {
+        // 's' / 'Shift+S' cycle sort / reverse
+        if code == 83u32 || shift {
+            let cur_sort = s.sort
+            s.select_sort(cur_sort, true, "Press Shift+S again to reverse.")
+        } else {
+            s.cycle_sort(1i8)
+        }
+        return tui.Action.Redraw
+    }
+    if code == 49u32 { return handle_tui_msg(mut s, TuiMsg.SwitchView { view: TuiView.All }) }
+    if code == 50u32 { return handle_tui_msg(mut s, TuiMsg.SwitchView { view: TuiView.Day }) }
+    if code == 51u32 { return handle_tui_msg(mut s, TuiMsg.SwitchView { view: TuiView.Week }) }
+    if code == 52u32 { return handle_tui_msg(mut s, TuiMsg.SwitchView { view: TuiView.Search }) }
+    if code == 109u32 { s.copy_selected_magnet(); return tui.Action.Redraw }
+    if code == 118u32 { s.show_selected_magnet(); return tui.Action.Redraw }
+
+    if s.focus == FocusZone.Header {
+        if code == terminal.KEY_LEFT {
+            s.cycle_sort(-1i8)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_RIGHT {
+            s.cycle_sort(1i8)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER || code == 32u32 {
+            let cur_sort = s.sort
+            s.select_sort(cur_sort, true, "Press Enter again to reverse.")
+            return tui.Action.Redraw
+        }
+    }
+
+    // Navigation in results
+    if code == terminal.KEY_UP || code == 107u32 {
+        if !s.torrents.is_empty() {
+            s.focus = FocusZone.Results
+            s.selected_index = if s.selected_index == 0u64 { s.torrents.len() - 1u64 } else { s.selected_index - 1u64 }
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_DOWN || code == 106u32 {
+        if !s.torrents.is_empty() {
+            s.focus = FocusZone.Results
+            s.selected_index = (s.selected_index + 1u64) % s.torrents.len()
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_PAGE_UP {
+        if !s.torrents.is_empty() {
+            let step = if s.last_list_height > 2u64 { s.last_list_height - 2u64 } else { 5u64 }
+            s.selected_index = if s.selected_index >= step { s.selected_index - step } else { 0u64 }
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        if !s.torrents.is_empty() {
+            let step = if s.last_list_height > 2u64 { s.last_list_height - 2u64 } else { 5u64 }
+            let next = s.selected_index + step
+            s.selected_index = if next < s.torrents.len() { next } else { s.torrents.len() - 1u64 }
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_HOME {
+        if !s.torrents.is_empty() {
+            s.selected_index = 0u64
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_END {
+        if !s.torrents.is_empty() {
+            s.selected_index = s.torrents.len() - 1u64
+            s.ensure_selection_visible()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_ENTER {
+        if s.selected_torrent() is .Some(t) {
+            s.open_details_for(t)
+            return tui.Action.Redraw
+        }
+    }
+    tui.Action.None
+}
+
+fn cycle_focus_zone(current: FocusZone, has_results: bool, dir: i8) -> FocusZone {
+    if !has_results {
+        return match current {
+            FocusZone.Query => FocusZone.Tabs,
+            _ => FocusZone.Query,
+        }
+    }
+    if dir >= 0i8 {
+        match current {
+            FocusZone.Query => FocusZone.Tabs,
+            FocusZone.Tabs => FocusZone.Header,
+            FocusZone.Header => FocusZone.Results,
+            FocusZone.Results => FocusZone.Query,
+        }
+    } else {
+        match current {
+            FocusZone.Query => FocusZone.Results,
+            FocusZone.Tabs => FocusZone.Query,
+            FocusZone.Header => FocusZone.Tabs,
+            FocusZone.Results => FocusZone.Header,
+        }
+    }
+}
+
+// Color palette
+fn c_bg() -> tui.Color { tui.Color.hex(0x071015u32) }
+fn c_panel() -> tui.Color { tui.Color.hex(0x0B1920u32) }
+fn c_focus_bg() -> tui.Color { tui.Color.hex(0x10242Bu32) }
+fn c_mint() -> tui.Color { tui.Color.hex(0x57E6B1u32) }
+fn c_border() -> tui.Color { tui.Color.hex(0x245A64u32) }
+fn c_ink() -> tui.Color { tui.Color.hex(0xE6F1F5u32) }
+fn c_sub() -> tui.Color { tui.Color.hex(0xB9CAD0u32) }
+fn c_muted() -> tui.Color { tui.Color.hex(0x8DA7B1u32) }
+fn c_warn() -> tui.Color { tui.Color.hex(0xF2C14Eu32) }
+fn c_err() -> tui.Color { tui.Color.hex(0xFF7A90u32) }
+fn c_ok() -> tui.Color { tui.Color.hex(0x4ADE80u32) }
+
+pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
+    let cols = v.width()
+    let rows = v.height()
+    s.last_cols = cols
+    s.last_rows = rows
+    let compact = cols < 76u16
+    let very_compact = cols < 54u16
+
+    // Calculate visible result rows: total rows - header(1) - search(3) - modebar(3) - results border/title/sort(4) - status(1) = rows - 12
+    let list_rows: u64 = if rows > 12u16 { (rows - 12u16).to_u64() } else { 3u64 }
+    s.last_list_height = list_rows
+    s.ensure_selection_visible()
+
+    v.col(tui.Box { background: c_bg(), width: .Fill, height: .Fill }) { mut v =>
+        // Top header bar
+        v.row(tui.Box {
+            background: c_bg(),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            justify: .SpaceBetween,
+            padding: tui.Insets { left: 1u8, right: 1u8 },
+        }) { mut v =>
+            let title_text = if very_compact { "NODE PIRATE v${VERSION}" } else { "NODE PIRATE  /  BLOOD v${VERSION}" }
+            v.text(title_text, tui.TextOptions { foreground: c_mint(), bold: true })
+
+            let active_host = if s.preferred_index < s.endpoints.len() {
+                endpoint_host_display(s.endpoints[s.preferred_index])
+            } else {
+                "none"
+            }
+            let proxy_label = if very_compact {
+                "[p:${s.endpoints.len()}]"
+            } else {
+                "[● ${active_host} · ${s.endpoints.len()} proxy · p]"
+            }
+            v.box_keyed("proxy-badge", tui.Box { background: c_bg(), hover_background: c_focus_bg() }) { mut v =>
+                v.text_untrusted(proxy_label, tui.TextOptions { foreground: c_mint() })
+            }
+            v.on_click(TuiMsg.OpenProxies)
+        }
+
+        // Search box
+        let search_border = if s.focus == FocusZone.Query { c_mint() } else { c_border() }
+        let search_bg = if s.focus == FocusZone.Query { c_focus_bg() } else { c_bg() }
+        v.row(tui.Box {
+            background: search_bg,
+            border: .Rounded,
+            border_color: search_border,
+            width: .Fill,
+            height: .Fixed { cells: 3u16 },
+            padding: tui.Insets { left: 1u8, right: 1u8 },
+            gap: 1u8,
+        }) { mut v =>
+            v.text("/", tui.TextOptions { foreground: c_mint(), bold: true })
+            tui.text_input(
+                mut v,
+                "query",
+                mut s.input,
+                "Search legal torrents…",
+                tui.TextInputOptions {
+                    foreground: c_ink(),
+                    background: search_bg,
+                    placeholder_color: c_muted(),
+                    width: .Fill,
+                    height: .Fixed { cells: 1u16 },
+                },
+            )
+            v.on_click(TuiMsg.FocusQuery)
+        }
+
+        // Mode & filter bar
+        v.row(tui.Box {
+            background: c_bg(),
+            width: .Fill,
+            height: .Fixed { cells: 3u16 },
+            gap: 1u8,
+        }) { mut v =>
+            draw_tab(mut v, "tab-all", "All", TuiView.All, s.active_view == TuiView.All)
+            draw_tab(mut v, "tab-day", if compact { "24h" } else { "Top 24h" }, TuiView.Day, s.active_view == TuiView.Day)
+            draw_tab(mut v, "tab-week", if very_compact { "Wk" } else if compact { "Week" } else { "Top week" }, TuiView.Week, s.active_view == TuiView.Week)
+            draw_tab(mut v, "tab-search", if very_compact { "Find" } else { "Search" }, TuiView.Search, s.active_view == TuiView.Search)
+
+            let cat_name = s.current_category_label()
+            let cat_text = if compact {
+                let short = if cat_name == "applications" { "apps" } else { cat_name.replace(" (all)", "") }
+                "Cat:${short}"
+            } else {
+                "Category: ${cat_name}"
+            }
+            v.button("cat-btn", cat_text, TuiMsg.CycleCategory { dir: 1i8 }, tui.ButtonOptions {
+                foreground: c_ink(),
+                background: c_panel(),
+                border: .Rounded,
+                border_color: if s.focus == FocusZone.Tabs { c_mint() } else { c_border() },
+                width: .Fill,
+            })
+
+            if !compact {
+                let trusted_bg = if s.filters.trusted { c_mint() } else { c_panel() }
+                let trusted_fg = if s.filters.trusted { c_bg() } else { c_sub() }
+                v.button("trusted-btn", if s.filters.trusted { "★ Trusted" } else { "Trusted" }, TuiMsg.ToggleTrusted, tui.ButtonOptions {
+                    foreground: trusted_fg,
+                    background: trusted_bg,
+                    border: .Rounded,
+                    border_color: if s.filters.trusted { c_mint() } else { c_border() },
+                    bold: s.filters.trusted,
+                })
+            }
+        }
+
+        // Results panel
+        let panel_title = match s.active_view {
+            TuiView.Search => "Search results",
+            TuiView.Day => "Top downloads · 24h",
+            TuiView.Week => "Top downloads · 7 days",
+            TuiView.All => "Full category ranking",
+        }
+        let line_width: u64 = if cols > 6u16 { (cols - 6u16).to_u64() } else { 24u64 }
+        v.col(tui.Box {
+            background: c_bg(),
+            border: .Rounded,
+            border_color: if s.focus == FocusZone.Results { c_mint() } else { c_border() },
+            width: .Fill,
+            height: .Fill,
+            padding: tui.Insets { left: 1u8, right: 1u8 },
+        }) { mut v =>
+            // Panel title line
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1u16 }, justify: .SpaceBetween }) { mut v =>
+                let heading = if s.loading { "${panel_title} (loading…)" } else { "${panel_title} (${s.torrents.len()})" }
+                v.text(heading, tui.TextOptions { foreground: c_muted(), bold: true })
+                if s.filters.is_active() {
+                    v.text("FILTERS ACTIVE", tui.TextOptions { foreground: c_warn(), bold: true })
+                }
+            }
+
+            // Sortable column header row
+            let hdr_bg = if s.focus == FocusZone.Header { c_focus_bg() } else { c_bg() }
+            let cols_spec = result_columns(line_width)
+            let arrow = match sort_direction(s.sort, s.sort_reversed) {
+                SortDirection.Asc => "↑",
+                SortDirection.Desc => "↓",
+            }
+            v.row(tui.Box { background: hdr_bg, width: .Fill, height: .Fixed { cells: 1u16 }, gap: 2u8 }) { mut v =>
+                for col in cols_spec {
+                    let base = match col.key {
+                        SortOrder.Category => "Type",
+                        SortOrder.Name => "Name",
+                        SortOrder.Seeders => "Seeds",
+                        SortOrder.Leechers => "Leech",
+                        SortOrder.Size => "Size",
+                        SortOrder.Date => "Date",
+                    }
+                    let label = if col.key == s.sort { "${base}${arrow}" } else { base }
+                    let fitted = fit_to_width(label, col.width)
+                    let key_id = "hdr-${sort_order_name(col.key)}"
+                    v.box_keyed(key_id, tui.Box { background: hdr_bg, hover_background: c_focus_bg() }) { mut v =>
+                        v.text(fitted, tui.TextOptions {
+                            foreground: if col.key == s.sort { c_mint() } else { c_sub() },
+                            background: hdr_bg,
+                            bold: col.key == s.sort,
+                        })
+                    }
+                    v.on_click(TuiMsg.SelectSort { sort: col.key, toggle: true })
+                }
+            }
+
+            // Results list
+            if s.torrents.is_empty() {
+                v.col(tui.Box { width: .Fill, height: .Fill, justify: .Center, align: .Center }) { mut v =>
+                    let empty_msg = if s.loading {
+                        "Fetching torrent metadata from API Bay…"
+                    } else if s.active_view == TuiView.Search && s.input.text().trim().is_empty() {
+                        "Press / to type a search query, or 1 / 2 / 3 to browse top rankings."
+                    } else {
+                        "No torrents to show. Try another query, category (c), or relax filters (t)."
+                    }
+                    v.text(empty_msg, tui.TextOptions { foreground: c_muted() })
+                }
+            } else {
+                let start = s.list_scroll_y
+                let end_raw = start + list_rows
+                let end = if end_raw < s.torrents.len() { end_raw } else { s.torrents.len() }
+                let idx = start
+                while idx < end {
+                    let row = s.torrents[idx]
+                    let is_sel = idx == s.selected_index
+                    let line = format_result_line(row, line_width)
+                    let row_bg = if is_sel { c_mint() } else { c_bg() }
+                    let row_fg = if is_sel { c_bg() } else { c_sub() }
+                    v.indexed(idx) { mut v =>
+                        v.box_keyed("row", tui.Box {
+                            background: row_bg,
+                            hover_background: if is_sel { c_mint() } else { c_focus_bg() },
+                            width: .Fill,
+                            height: .Fixed { cells: 1u16 },
+                        }) { mut v =>
+                            v.text_untrusted(line, tui.TextOptions {
+                                foreground: row_fg,
+                                background: row_bg,
+                                bold: is_sel,
+                            })
+                        }
+                        v.on_click(TuiMsg.OpenRow { index: idx })
+                    }
+                    idx = idx + 1u64
+                }
+            }
+        }
+
+        // Status bar
+        let status_fg = match s.status_tone {
+            StatusTone.Normal => c_muted(),
+            StatusTone.Success => c_ok(),
+            StatusTone.Warn => c_warn(),
+            StatusTone.Error => c_err(),
+        }
+        v.row(tui.Box {
+            background: c_bg(),
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            padding: tui.Insets { left: 1u8, right: 1u8 },
+        }) { mut v =>
+            v.text_untrusted(s.status_text, tui.TextOptions { foreground: status_fg })
+        }
+    }
+
+    // Active modal overlay
+    match s.modal {
+        ModalMode.Details => draw_details_modal(s, mut v, cols, rows),
+        ModalMode.Help => draw_help_modal(s, mut v, cols, rows),
+        ModalMode.Proxies => draw_proxies_modal(s, mut v, cols, rows),
+        ModalMode.None => (),
+    }
+}
+
+fn draw_tab(mut v: tui.View<TuiMsg>, key: str, label: str, target: TuiView, active: bool) {
+    let bg = if active { c_mint() } else { c_bg() }
+    let fg = if active { c_bg() } else { c_sub() }
+    v.button(key, label, TuiMsg.SwitchView { view: target }, tui.ButtonOptions {
+        foreground: fg,
+        background: bg,
+        border: .Rounded,
+        border_color: if active { c_mint() } else { c_border() },
+        bold: active,
+    })
+}
+
+fn modal_dims(cols: u16, rows: u16) -> (u16, u16) {
+    let mw: u16 = if cols < 72u16 {
+        if cols > 2u16 { cols - 2u16 } else { cols }
+    } else {
+        let cand = cols - 4u16
+        if cand > 96u16 { 96u16 } else { cand }
+    }
+    let mh: u16 = if rows < 20u16 {
+        if rows > 2u16 { rows - 2u16 } else { rows }
+    } else {
+        let cand = rows - 4u16
+        if cand > 26u16 { 26u16 } else { cand }
+    }
+    (mw, mh)
+}
+
+fn draw_details_modal(s: TuiState, mut v: tui.View<TuiMsg>, cols: u16, rows: u16) {
+    let (mw, mh) = modal_dims(cols, rows)
+    let narrow = cols < 80u16
+    v.overlay("details-modal", tui.Overlay {
+        background: c_panel(),
+        border: .Rounded,
+        border_color: c_mint(),
+        width: .Fixed { cells: mw },
+        height: .Fixed { cells: mh },
+        padding: tui.Insets { top: 1u8, right: 1u8, bottom: 1u8, left: 1u8 },
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.text("Torrent details", tui.TextOptions { foreground: c_mint(), bold: true })
+        v.scroll("details-scroll", tui.Scroll {
+            background: c_panel(),
+            width: .Fill,
+            height: .Fill,
+            offset_y: s.modal_scroll_y,
+        }) { mut v =>
+            if s.modal_torrent is .Some(t) {
+                let header_block = format_details(t)
+                for line in header_block.lines() {
+                    v.text_untrusted(line, tui.TextOptions { foreground: c_ink(), wrap: true })
+                }
+                v.text("", tui.TextOptions {})
+                for line in sanitize_multiline(s.modal_body).lines() {
+                    v.text_untrusted(line, tui.TextOptions { foreground: c_sub(), wrap: true })
+                }
+                if s.modal_magnet is .Some(mag) {
+                    v.text("", tui.TextOptions {})
+                    v.text("Magnet link:", tui.TextOptions { foreground: c_mint(), bold: true })
+                    v.text_untrusted(mag, tui.TextOptions { foreground: c_ink(), wrap: true })
+                }
+                let imdb_url = create_imdb_url(t.name, t.imdb_id)
+                let imdb_search = create_imdb_search_url(t.name)
+                v.text("", tui.TextOptions {})
+                if imdb_url != imdb_search {
+                    v.text_untrusted("IMDb: ${imdb_url}", tui.TextOptions { foreground: c_mint(), wrap: true })
+                }
+                v.text_untrusted("IMDb search: ${imdb_search}", tui.TextOptions { foreground: c_muted(), wrap: true })
+                v.text("", tui.TextOptions {})
+                v.text("↑/↓ scroll · Tab actions · m copy magnet · v show link · u copy IMDb · Esc close", tui.TextOptions { foreground: c_muted(), wrap: true })
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 3u16 }, gap: 1u8 }) { mut v =>
+            draw_modal_btn(mut v, "btn-copy", if narrow { "Magnet" } else { "Copy magnet" }, TuiMsg.CopyMagnet, s.modal_action_idx == 0u64)
+            draw_modal_btn(mut v, "btn-show", if narrow { "Show" } else { "Show link" }, TuiMsg.ShowMagnet, s.modal_action_idx == 1u64)
+            draw_modal_btn(mut v, "btn-imdb", if narrow { "IMDb" } else { "Copy IMDb" }, TuiMsg.CopyImdb, s.modal_action_idx == 2u64)
+            draw_modal_btn(mut v, "btn-close", "Close", TuiMsg.CloseModal, s.modal_action_idx == 3u64)
+        }
+    }
+    v.on_backdrop_click(TuiMsg.CloseModal)
+}
+
+fn draw_modal_btn(mut v: tui.View<TuiMsg>, key: str, label: str, move msg: TuiMsg, active: bool) {
+    v.button(key, label, move msg, tui.ButtonOptions {
+        foreground: if active { c_bg() } else { c_ink() },
+        background: if active { c_mint() } else { c_bg() },
+        border: .Rounded,
+        border_color: if active { c_mint() } else { c_border() },
+        width: .Fill,
+        bold: active,
+    })
+}
+
+fn draw_proxies_modal(s: TuiState, mut v: tui.View<TuiMsg>, cols: u16, rows: u16) {
+    let (mw, mh) = modal_dims(cols, rows)
+    v.overlay("proxies-modal", tui.Overlay {
+        background: c_panel(),
+        border: .Rounded,
+        border_color: c_mint(),
+        width: .Fixed { cells: mw },
+        height: .Fixed { cells: mh },
+        padding: tui.Insets { top: 1u8, right: 1u8, bottom: 1u8, left: 1u8 },
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        let hdr = if s.probing_proxies { "API Proxy Pool (probing…)" } else { "API Proxy Pool (${s.endpoints.len()} configured)" }
+        v.text(hdr, tui.TextOptions { foreground: c_mint(), bold: true })
+        v.text("Select a proxy and press Enter to pin it, r to probe all, or f to auto-pick fastest.", tui.TextOptions { foreground: c_muted(), wrap: true })
+        v.text("", tui.TextOptions {})
+        v.scroll("proxies-scroll", tui.Scroll {
+            background: c_panel(),
+            width: .Fill,
+            height: .Fill,
+            offset_y: s.modal_scroll_y,
+        }) { mut v =>
+            let i: u64 = 0u64
+            while i < s.endpoints.len() {
+                let ep = s.endpoints[i]
+                let is_sel = i == s.proxy_selected_index
+                let is_pref = i == s.preferred_index
+                let star = if is_pref { "★" } else { " " }
+                let health_tag = "○ idle"
+                let lat_text = "    —"
+                let err_suffix = ""
+                if i < s.endpoint_health.len() {
+                    let h = s.endpoint_health[i]
+                    health_tag = if h.ok { "● ok  " } else { "✕ fail" }
+                    lat_text = "${pad_left("${h.latency_ms}", 4u64)} ms"
+                    if h.error is .Some(e) {
+                        err_suffix = "  (${e})"
+                    }
+                } else if i < s.endpoint_stats.len() {
+                    let st = s.endpoint_stats[i]
+                    if st.last_error is .Some(e) {
+                        health_tag = "✕ err "
+                        err_suffix = "  (${e})"
+                    } else if st.successes > 0u64 {
+                        health_tag = "● ok  "
+                    }
+                    if st.last_latency_ms is .Some(ms) {
+                        lat_text = "${pad_left("${ms}", 4u64)} ms"
+                    }
+                }
+                let counts = if i < s.endpoint_stats.len() {
+                    "ok:${s.endpoint_stats[i].successes} fail:${s.endpoint_stats[i].failures}"
+                } else {
+                    "ok:0 fail:0"
+                }
+                let line = "${star} ${health_tag}  ${lat_text}  [${counts}]  ${ep}${err_suffix}"
+                let bg = if is_sel { c_mint() } else { c_panel() }
+                let fg = if is_sel { c_bg() } else { c_ink() }
+                v.indexed(i) { mut v =>
+                    v.box_keyed("proxy-row", tui.Box { background: bg, width: .Fill, height: .Fixed { cells: 1u16 } }) { mut v =>
+                        v.text_untrusted(line, tui.TextOptions { foreground: fg, background: bg, bold: is_sel })
+                    }
+                    v.on_click(TuiMsg.PinProxy { index: i })
+                }
+                i = i + 1u64
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 3u16 }, gap: 1u8 }) { mut v =>
+            draw_modal_btn(mut v, "proxy-pin", "Pin selected", TuiMsg.PinProxy { index: s.proxy_selected_index }, false)
+            draw_modal_btn(mut v, "proxy-probe", "Probe all (r)", TuiMsg.ProbeProxies, false)
+            draw_modal_btn(mut v, "proxy-fast", "Fastest (f)", TuiMsg.SelectFastestProxy, false)
+            draw_modal_btn(mut v, "proxy-close", "Close", TuiMsg.CloseModal, false)
+        }
+    }
+    v.on_backdrop_click(TuiMsg.CloseModal)
+}
+
+fn draw_help_modal(s: TuiState, mut v: tui.View<TuiMsg>, cols: u16, rows: u16) {
+    let (mw, mh) = modal_dims(cols, rows)
+    v.overlay("help-modal", tui.Overlay {
+        background: c_panel(),
+        border: .Rounded,
+        border_color: c_mint(),
+        width: .Fixed { cells: mw },
+        height: .Fixed { cells: mh },
+        padding: tui.Insets { top: 1u8, right: 1u8, bottom: 1u8, left: 1u8 },
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: true,
+    }) { mut v =>
+        v.text("NODE PIRATE HELP (Blood v${VERSION})", tui.TextOptions { foreground: c_mint(), bold: true })
+        v.scroll("help-scroll", tui.Scroll {
+            background: c_panel(),
+            width: .Fill,
+            height: .Fill,
+            offset_y: s.modal_scroll_y,
+        }) { mut v =>
+            let lines: Vec<str> = [
+                "",
+                "Views",
+                "  1  All rankings       2  Top 24h",
+                "  3  Top week           4  Search",
+                "",
+                "Results & Sorting",
+                "  ↑/↓ or j/k     Move selection      PgUp/PgDn  Page scroll",
+                "  Enter / click  Open details modal",
+                "  Header click   Sort column; click again to reverse",
+                "  Tab to header  ←/→ column; Enter reverses",
+                "  c / Shift+C    Cycle category forward / backward",
+                "  s / Shift+S    Next visible sort / reverse direction",
+                "  t              Toggle Trusted/VIP uploader filter",
+                "  r              Force refresh (bypass 2m feed cache)",
+                "",
+                "Proxy Pool",
+                "  p              Open API Proxy Pool manager & live latency probe",
+                "  (in modal)     Enter pins mirror · r probes all · f picks fastest",
+                "",
+                "Links (no auto-launching)",
+                "  m / right-click  Copy magnet URI (OSC 52)",
+                "  v                Show magnet link in modal",
+                "  u                Copy IMDb search URL (inside details)",
+                "",
+                "General",
+                "  /                Focus search query",
+                "  Tab / Shift+Tab  Cycle focus zones / modal actions",
+                "  ? or F1          Toggle this help",
+                "  Esc / q          Close modal or quit",
+                "",
+                "CLI discovery: node-pirate --help · node-pirate endpoints · node-pirate config",
+            ]
+            for line in lines {
+                v.text(line, tui.TextOptions { foreground: c_sub(), wrap: true })
+            }
+        }
+    }
+    v.on_backdrop_click(TuiMsg.CloseModal)
+}
+
+fn dispatch_pending_jobs(
+    mut state: TuiState,
+    job_ch: std.sync.Channel<WorkerJob>,
+    latest_feed_req: std.sync.Shared<std.sync.Atomic<u64>>,
+    latest_details_req: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    for job in state.pending_jobs {
+        match job {
+            WorkerJob.Search { req_id, .. } => {
+                std.sync.Shared.with(latest_feed_req) { a => a.store(req_id, std.sync.Ordering.Release) }
+            }
+            WorkerJob.Top { req_id, .. } => {
+                std.sync.Shared.with(latest_feed_req) { a => a.store(req_id, std.sync.Ordering.Release) }
+            }
+            WorkerJob.Details { req_id, .. } => {
+                std.sync.Shared.with(latest_details_req) { a => a.store(req_id, std.sync.Ordering.Release) }
+            }
+            _ => (),
+        }
+        let _ = job_ch.try_send(job.clone())
+    }
+    state.pending_jobs.clear()
+}
+
+pub fn run_tui(
+    move client: ApiBayClient,
+    options: TuiOptions = TuiOptions {},
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let caps = terminal.caps_from_env()
+    let config = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        title: "node-pirate",
+    }
+    let state = TuiState.new(client.endpoints.clone(), options, true, caps.mux)
+    let rt = tui.Runtime.new<TuiMsg>(100u16, 30u16, .Dark, caps, config)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+
+    let rx_ch: std.sync.Channel<TuiMsg> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.release(move rx_ch)
+    let job_ch: std.sync.Channel<WorkerJob> = std.sync.Channel.new(64u64)
+    defer std.sync.Channel.release(move job_ch)
+    let client_ch: std.sync.Channel<ApiBayClient> = std.sync.Channel.new(1u64)
+    defer std.sync.Channel.release(move client_ch)
+    let _ = client_ch.try_send(move client)
+
+    let latest_feed_req = std.sync.Shared.new_atomic<u64>(state.active_req_id)
+    let latest_details_req = std.sync.Shared.new_atomic<u64>(state.active_details_req_id)
+
+    dispatch_pending_jobs(mut state, job_ch, latest_feed_req, latest_details_req)
+
+    let status_code: i32 = scope {
+        let worker = fork {
+            let worker_feed_req = latest_feed_req.share()
+            let worker_det_req = latest_details_req.share()
+            defer std.sync.Shared.release_atomic(move worker_feed_req)
+            defer std.sync.Shared.release_atomic(move worker_det_req)
+            let cli_opt: Option<ApiBayClient> = try { .Some(client_ch.recv()?) } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            if cli_opt is .Some(cli) {
+                loop {
+                    let job = try { job_ch.recv()? } catch {
+                        std.sync.ChannelClosed { .. } => break
+                    }
+                    match move job {
+                        WorkerJob.Search { req_id, query, category, sort, reverse, limit } => {
+                            let cur = std.sync.Shared.with(worker_feed_req) { a => a.load(std.sync.Ordering.Acquire) }
+                            if cur != req_id {
+                                continue
+                            }
+                            let msg = try {
+                                let resp = cli.search(SearchOptions { query, category, sort, reverse, limit })?
+                                TuiMsg.FeedLoaded {
+                                    req_id,
+                                    view: TuiView.Search,
+                                    response: move resp,
+                                    stats: cli.stats.clone(),
+                                    preferred_index: cli.preferred_index,
+                                }
+                            } catch {
+                                e => TuiMsg.FeedFailed {
+                                    req_id,
+                                    error: e.message(),
+                                    stats: cli.stats.clone(),
+                                }
+                            }
+                            let _ = rx_ch.try_send(move msg)
+                            let _ = waker.wake()
+                        }
+                        WorkerJob.Top { req_id, period, category, sort, reverse, limit, refresh } => {
+                            let cur = std.sync.Shared.with(worker_feed_req) { a => a.load(std.sync.Ordering.Acquire) }
+                            if cur != req_id {
+                                continue
+                            }
+                            let view = match period {
+                                TopPeriod.Day => TuiView.Day,
+                                TopPeriod.Week => TuiView.Week,
+                                TopPeriod.All => TuiView.All,
+                            }
+                            let msg = try {
+                                let resp = cli.top(TopOptions { period, category, sort, reverse, limit, refresh })?
+                                TuiMsg.FeedLoaded {
+                                    req_id,
+                                    view,
+                                    response: move resp,
+                                    stats: cli.stats.clone(),
+                                    preferred_index: cli.preferred_index,
+                                }
+                            } catch {
+                                e => TuiMsg.FeedFailed {
+                                    req_id,
+                                    error: e.message(),
+                                    stats: cli.stats.clone(),
+                                }
+                            }
+                            let _ = rx_ch.try_send(move msg)
+                            let _ = waker.wake()
+                        }
+                        WorkerJob.Details { req_id, torrent_id } => {
+                            let cur = std.sync.Shared.with(worker_det_req) { a => a.load(std.sync.Ordering.Acquire) }
+                            if cur != req_id {
+                                continue
+                            }
+                            let msg = try {
+                                let det = cli.details(torrent_id.clone())?
+                                TuiMsg.DetailsLoaded {
+                                    req_id,
+                                    torrent_id,
+                                    details: move det,
+                                    stats: cli.stats.clone(),
+                                }
+                            } catch {
+                                e => TuiMsg.DetailsFailed {
+                                    req_id,
+                                    torrent_id,
+                                    error: e.message(),
+                                }
+                            }
+                            let _ = rx_ch.try_send(move msg)
+                            let _ = waker.wake()
+                        }
+                        WorkerJob.ProbeProxies { select_fastest } => {
+                            let health = if select_fastest {
+                                cli.select_fastest()
+                            } else {
+                                cli.health()
+                            }
+                            let msg = TuiMsg.ProxiesProbed {
+                                health: move health,
+                                stats: cli.stats.clone(),
+                                preferred_index: cli.preferred_index,
+                                pinned_fastest: select_fastest,
+                            }
+                            let _ = rx_ch.try_send(move msg)
+                            let _ = waker.wake()
+                        }
+                        WorkerJob.PinProxy { index } => {
+                            let _ = cli.pin_endpoint(index)
+                        }
+                    }
+                }
+            }
+        }
+
+        let rc = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wch,
+            rx_ch,
+            { mut st, mut v =>
+                draw_tui(mut st, mut v)
+            },
+            { mut st, move msg =>
+                let act = handle_tui_msg(mut st, move msg)
+                dispatch_pending_jobs(mut st, job_ch, latest_feed_req, latest_details_req)
+                act
+            },
+            { mut st, ev, rx =>
+                let act = handle_tui_event(mut st, ev, rx)
+                dispatch_pending_jobs(mut st, job_ch, latest_feed_req, latest_details_req)
+                act
+            },
+        )
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+        rc
+    }
+    std.sync.Shared.release_atomic(move latest_feed_req)
+    std.sync.Shared.release_atomic(move latest_details_req)
+    if status_code == 0i32 { 0u8 } else { 1u8 }
+}

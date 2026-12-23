@@ -1,0 +1,452 @@
+namespace node_pirate;
+
+@derive(std.Eq, std.Show)
+pub struct CategoryGroup {
+    pub name: str,
+    pub ids: Vec<u64>,
+    pub description: str,
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SortOrder {
+    Category,
+    Seeders,
+    Leechers,
+    Date,
+    Size,
+    Name,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TopPeriod {
+    Day,
+    Week,
+    All,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TorrentSummary {
+    pub id: str,
+    pub name: str,
+    pub info_hash: str,
+    pub leechers: u64,
+    pub seeders: u64,
+    pub size: u64,
+    pub file_count: u64,
+    pub username: str,
+    /// UTC epoch milliseconds
+    pub added_ms: i64,
+    pub status: str,
+    pub category: u64,
+    pub imdb_id: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TorrentDetails {
+    pub summary: TorrentSummary,
+    pub description: str = "",
+    pub language: Option<u64> = .None,
+    pub text_language: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SearchOptions {
+    pub query: str,
+    pub category: Vec<u64> = [0u64],
+    pub sort: SortOrder = SortOrder.Seeders,
+    pub reverse: bool = false,
+    pub limit: u64 = 100u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SearchResponse {
+    pub endpoint: str,
+    pub results: Vec<TorrentSummary>,
+    pub available_results: u64 = 0u64,
+    pub has_unfiltered: bool = false,
+    pub unfiltered_results: u64 = 0u64,
+    pub offset: u64 = 0u64,
+    pub partial: bool = false,
+    pub failed_sources: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TopOptions {
+    pub period: TopPeriod,
+    pub category: Vec<u64> = [0u64],
+    pub sort: SortOrder = SortOrder.Seeders,
+    pub reverse: bool = false,
+    pub limit: u64 = 0u64,
+    pub refresh: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailsResponse {
+    pub endpoint: str,
+    pub torrent: TorrentDetails,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EndpointHealth {
+    pub url: str,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub error: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EndpointStats {
+    pub endpoint: str,
+    pub failures: u64 = 0u64,
+    pub successes: u64 = 0u64,
+    pub last_error: Option<str> = .None,
+    pub last_latency_ms: Option<u64> = .None,
+}
+
+pub fn category_groups() -> Vec<CategoryGroup> {
+    [
+        CategoryGroup { name: "all", ids: [0u64], description: "Every supported category" },
+        CategoryGroup { name: "audio", ids: [100u64], description: "All audio categories" },
+        CategoryGroup { name: "movies", ids: [201u64, 202u64, 207u64, 209u64], description: "Movies, DVD, HD movies, and 3D movies" },
+        CategoryGroup { name: "tv", ids: [205u64, 208u64], description: "TV shows and HD TV shows" },
+        CategoryGroup { name: "video", ids: [200u64], description: "All video categories, including movies and TV" },
+        CategoryGroup { name: "applications", ids: [300u64], description: "All application categories (alias: app)" },
+        CategoryGroup { name: "games", ids: [400u64], description: "All game categories" },
+        CategoryGroup { name: "other", ids: [600u64], description: "Books, comics, pictures, and other categories" },
+    ]
+}
+
+pub fn parse_category(value: Option<str>) -> Vec<u64> fails { AppError } {
+    let raw = match value {
+        .None => return [0u64],
+        .Some(v) => v,
+    }
+    if raw.is_empty() {
+        return [0u64]
+    }
+    let normalized = ascii_lower(raw.trim())
+    if normalized.is_empty() {
+        return [0u64]
+    }
+    if normalized.contains(",") {
+        let parts = normalized.split(",")
+        let seen: Set<u64> = Set.new()
+        let out: Vec<u64> = []
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                fail app_error("Category lists cannot contain empty entries.")
+            }
+            let parsed = parse_single_category(trimmed)?
+            for id in parsed {
+                if id == 0u64 {
+                    return [0u64]
+                }
+                if seen.insert(id) {
+                    out.push(id)
+                }
+            }
+        }
+        return out
+    }
+    parse_single_category(normalized)?
+}
+
+fn parse_single_category(normalized: str) -> Vec<u64> fails { AppError } {
+    if normalized == "all" { return [0u64] }
+    if normalized == "audio" { return [100u64] }
+    if normalized == "video" { return [200u64] }
+    if normalized == "movies" { return [201u64, 202u64, 207u64, 209u64] }
+    if normalized == "tv" { return [205u64, 208u64] }
+    if normalized == "applications" || normalized == "app" { return [300u64] }
+    if normalized == "games" { return [400u64] }
+    if normalized == "other" { return [600u64] }
+
+    if normalized.len() >= 1u64 && normalized.len() <= 3u64 && is_all_ascii_digits(normalized) {
+        let n = try { std.num.parse_u64(normalized)? } catch { _ => 1000u64 }
+        if n <= 999u64 {
+            return [n]
+        }
+    }
+    fail app_error("Unknown category \"${normalized}\". Use all, audio, video, movies, tv, applications, app, games, other, or a numeric Pirate Bay category.")
+}
+
+pub fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_sort(value: Option<str>) -> SortOrder fails { AppError } {
+    let raw = match value {
+        .None => return SortOrder.Seeders,
+        .Some(v) => ascii_lower(v.trim()),
+    }
+    if raw == "s" || raw == "seed" || raw == "seeds" || raw == "seeders" {
+        return SortOrder.Seeders
+    }
+    if raw == "l" || raw == "leech" || raw == "leeches" || raw == "leechers" {
+        return SortOrder.Leechers
+    }
+    if raw == "date" || raw == "added" {
+        return SortOrder.Date
+    }
+    if raw == "size" {
+        return SortOrder.Size
+    }
+    if raw == "name" {
+        return SortOrder.Name
+    }
+    if raw == "category" || raw == "type" {
+        return SortOrder.Category
+    }
+    fail app_error("Unknown sort order \"${raw}\". Use category, seeders, leechers, date, size, or name.")
+}
+
+pub fn sort_order_name(sort: SortOrder) -> str {
+    match sort {
+        SortOrder.Category => "category",
+        SortOrder.Seeders => "seeders",
+        SortOrder.Leechers => "leechers",
+        SortOrder.Date => "date",
+        SortOrder.Size => "size",
+        SortOrder.Name => "name",
+    }
+}
+
+pub fn parse_top_period(value: Option<str>) -> TopPeriod fails { AppError } {
+    let raw = match value {
+        .None => return TopPeriod.Day,
+        .Some(v) => ascii_lower(v.trim()),
+    }
+    if raw == "day" || raw == "daily" || raw == "24h" {
+        return TopPeriod.Day
+    }
+    if raw == "week" || raw == "weekly" || raw == "7d" {
+        return TopPeriod.Week
+    }
+    if raw == "all" {
+        return TopPeriod.All
+    }
+    fail app_error("Unknown top period \"${raw}\". Use day or 24h, week or 7d, or all.")
+}
+
+pub fn top_period_name(period: TopPeriod) -> str {
+    match period {
+        TopPeriod.Day => "day",
+        TopPeriod.Week => "week",
+        TopPeriod.All => "all",
+    }
+}
+
+pub fn sort_direction(sort: SortOrder, reverse: bool = false) -> SortDirection {
+    let default_asc = sort is SortOrder.Name | SortOrder.Category
+    let asc = if reverse { !default_asc } else { default_asc }
+    if asc { SortDirection.Asc } else { SortDirection.Desc }
+}
+
+pub fn sort_direction_name(dir: SortDirection) -> str {
+    match dir {
+        SortDirection.Asc => "asc",
+        SortDirection.Desc => "desc",
+    }
+}
+
+pub fn reverse_for_sort_direction(sort: SortOrder, direction: SortDirection) -> bool {
+    sort_direction(sort, false) != direction
+}
+
+fn compare_names_ci(a: str, b: str) -> std.Ordering {
+    let la = ascii_lower(a)
+    let lb = ascii_lower(b)
+    let ord = la.cmp(lb)
+    if ord != std.Ordering.Equal {
+        return ord
+    }
+    a.cmp(b)
+}
+
+pub fn sort_torrents(results: Vec<TorrentSummary>, sort: SortOrder, reverse: bool = false) -> Vec<TorrentSummary> {
+    let sorted = results.clone()
+    sorted.sort_by { (left: TorrentSummary, right: TorrentSummary) -> std.Ordering =>
+        let base = match sort {
+            SortOrder.Seeders => right.seeders.cmp(left.seeders),
+            SortOrder.Leechers => right.leechers.cmp(left.leechers),
+            SortOrder.Date => right.added_ms.cmp(left.added_ms),
+            SortOrder.Size => right.size.cmp(left.size),
+            SortOrder.Name => compare_names_ci(left.name, right.name),
+            SortOrder.Category => {
+                let c = left.category.cmp(right.category)
+                if c != std.Ordering.Equal { c } else { compare_names_ci(left.name, right.name) }
+            }
+        }
+        if reverse {
+            match base {
+                std.Ordering.Less => std.Ordering.Greater,
+                std.Ordering.Greater => std.Ordering.Less,
+                std.Ordering.Equal => std.Ordering.Equal,
+            }
+        } else {
+            base
+        }
+    }
+    sorted
+}
+
+pub fn dedupe_torrents(torrents: Vec<TorrentSummary>) -> Vec<TorrentSummary> {
+    let index_by_hash: Map<str, u64> = Map.new()
+    let out: Vec<TorrentSummary> = []
+    for t in torrents {
+        let existing_idx = index_by_hash.lookup(t.info_hash)
+        match existing_idx {
+            .Some(idx) => {
+                if t.seeders > out[idx].seeders {
+                    let _ = try { std.Vec.replace(mut out, idx, t.clone())? } catch { std.NotFound { .. } => t.clone() }
+                }
+            }
+            .None => {
+                let idx = out.len()
+                index_by_hash.insert(t.info_hash.clone(), idx)
+                out.push(t.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return "0 B"
+    }
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB", "PB"]
+    let val = bytes.to_f64()
+    let idx: u64 = 0u64
+    while val >= 1024.0 && idx + 1u64 < units.len() {
+        val = val / 1024.0
+        idx = idx + 1u64
+    }
+    if idx == 0u64 {
+        return "${bytes} B"
+    }
+    if val >= 10.0 {
+        let rounded = (val + 0.5).to_u64()
+        return "${rounded} ${units[idx]}"
+    }
+    let tenths = (val * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if whole >= 10u64 {
+        return "${whole} ${units[idx]}"
+    }
+    "${whole}.${frac} ${units[idx]}"
+}
+
+pub fn format_date(added_ms: i64) -> str {
+    let ts = std.time.Timestamp { ns: added_ms * 1_000_000i64 }
+    let dt = std.time.utc(ts)
+    let m = dt.date.month.to_u64()
+    let d = dt.date.day.to_u64()
+    let y = dt.date.year.to_i64()
+    let ms = if m < 10u64 { "0${m}" } else { "${m}" }
+    let ds = if d < 10u64 { "0${d}" } else { "${d}" }
+    "${ms}/${ds}/${y}"
+}
+
+pub fn format_iso8601(added_ms: i64) -> str {
+    let sec = if added_ms >= 0i64 { added_ms / 1000i64 } else { (added_ms - 999i64) / 1000i64 }
+    let ms = added_ms - sec * 1000i64
+    let ts = std.time.Timestamp { ns: sec * 1_000_000_000i64 }
+    let dt = std.time.utc(ts)
+    let y = pad_zero_u64(dt.date.year.to_u64(), 4u64)
+    let mo = pad_zero_u64(dt.date.month.to_u64(), 2u64)
+    let da = pad_zero_u64(dt.date.day.to_u64(), 2u64)
+    let hr = pad_zero_u64(dt.time.hour.to_u64(), 2u64)
+    let mi = pad_zero_u64(dt.time.minute.to_u64(), 2u64)
+    let sc = pad_zero_u64(dt.time.second.to_u64(), 2u64)
+    let mstr = pad_zero_u64(ms.to_u64(), 3u64)
+    "${y}-${mo}-${da}T${hr}:${mi}:${sc}.${mstr}Z"
+}
+
+fn pad_zero_u64(v: u64, width: u64) -> str {
+    let s = "${v}"
+    if s.len() >= width {
+        return s
+    }
+    "${repeat_str("0", width - s.len())}${s}"
+}
+
+pub fn parse_yyyy_mm_dd_epoch_ms(value: str) -> i64 fails { AppError } {
+    if value.len() != 10u64 || value.byte(4u64) != 45u8 || value.byte(7u64) != 45u8 {
+        fail app_error("Date must be a valid date in YYYY-MM-DD format.")
+    }
+    let d = try { std.time.parse_date(value)? } catch { std.Malformed { .. } => fail app_error("Date must be a valid date in YYYY-MM-DD format.") }
+    let days = std.time.days_from_civil(d)
+    days * 86_400_000i64
+}
+
+pub fn parse_iso8601_epoch_ms(value: str) -> i64 fails { AppError } {
+    let ts = try { std.time.parse_rfc3339(value)? } catch { std.Malformed { .. } => fail app_error("Invalid ISO-8601 timestamp.") }
+    ts.ns / 1_000_000i64
+}
+
+pub fn category_label(category: u64) -> str {
+    if category == 201u64 || category == 202u64 || category == 207u64 || category == 209u64 {
+        return "Movie"
+    }
+    if category == 205u64 || category == 208u64 {
+        return "TV"
+    }
+    if category == 203u64 { return "Music" }
+    if category == 204u64 { return "Clips" }
+    let group = (category / 100u64) * 100u64
+    if group == 100u64 { return "Audio" }
+    if group == 200u64 { return "Video" }
+    if group == 300u64 { return "Apps" }
+    if group == 400u64 { return "Games" }
+    if group == 600u64 { return "Other" }
+    "Any"
+}
+
+pub fn matches_category(torrent_category: u64, requested: Vec<u64>) -> bool {
+    for id in requested {
+        if id == 0u64 {
+            return true
+        }
+        if id % 100u64 == 0u64 {
+            if torrent_category / 100u64 == id / 100u64 {
+                return true
+            }
+        } else if torrent_category == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn category_filters_equal(left: Vec<u64>, right: Vec<u64>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
