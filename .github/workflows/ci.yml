@@ -31,9 +31,7 @@ jobs:
         shell: bash
         run: |
           command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.19
-          rm -f install.sh
+          sh .github/install-blood.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and build native Blood binary

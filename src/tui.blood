@@ -1092,17 +1092,17 @@ fn cycle_focus_zone(current: FocusZone, has_results: bool, dir: i8) -> FocusZone
 }
 
 // Color palette
-fn c_bg() -> tui.Color { tui.Color.hex(0x071015u32) }
-fn c_panel() -> tui.Color { tui.Color.hex(0x0B1920u32) }
-fn c_focus_bg() -> tui.Color { tui.Color.hex(0x10242Bu32) }
-fn c_mint() -> tui.Color { tui.Color.hex(0x57E6B1u32) }
-fn c_border() -> tui.Color { tui.Color.hex(0x245A64u32) }
-fn c_ink() -> tui.Color { tui.Color.hex(0xE6F1F5u32) }
-fn c_sub() -> tui.Color { tui.Color.hex(0xB9CAD0u32) }
-fn c_muted() -> tui.Color { tui.Color.hex(0x8DA7B1u32) }
-fn c_warn() -> tui.Color { tui.Color.hex(0xF2C14Eu32) }
-fn c_err() -> tui.Color { tui.Color.hex(0xFF7A90u32) }
-fn c_ok() -> tui.Color { tui.Color.hex(0x4ADE80u32) }
+fn c_bg() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x071015u32) }
+fn c_panel() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x0B1920u32) }
+fn c_focus_bg() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x10242Bu32) }
+fn c_mint() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x57E6B1u32) }
+fn c_border() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x245A64u32) }
+fn c_ink() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xE6F1F5u32) }
+fn c_sub() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xB9CAD0u32) }
+fn c_muted() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x8DA7B1u32) }
+fn c_warn() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xF2C14Eu32) }
+fn c_err() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0xFF7A90u32) }
+fn c_ok() -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(0x4ADE80u32) }
 
 pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
     let cols = v.width()

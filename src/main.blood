@@ -14,6 +14,7 @@ pub fn main() -> u8 {
         terminal.TermWakeSys,
         std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Unaudited,
         http.Client.Reactor(http_cfg),
     } {
         let args = std.os.args()

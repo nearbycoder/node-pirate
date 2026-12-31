@@ -23,6 +23,8 @@ Only search for and download content you have the legal right to access.
 - CSV/TSV exports neutralize spreadsheet formula injection (`=`, `+`, `@`, `-`)
 - No embedded downloader, tracker stack, or automatic magnet launching
 
+The HTTP client uses Blood's built-in TLS provider. [Blood classifies its TLS implementation as pre-alpha and unaudited](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/README.md). Avoid using sensitive credentials or relying on it in production.
+
 ## Install
 
 ### Via npm (`npx` or global install)
@@ -45,18 +47,20 @@ The installer downloads the prebuilt binary for Linux x86_64, Linux arm64, or ma
 
 ### Build from source with Blood
 
-Install the [Blood toolchain](https://blood-lang.org/):
+Install Clang and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). From the repository root, the following script installs the compiler version pinned in `package.blood` for both local and CI builds.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+sh .github/install-blood.sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Then check, test, and build:
+Then fetch the locked packages, test, and build.
 
 ```sh
+blood pkg fetch
 blood check
 blood test
+mkdir -p dist "$HOME/.local/bin"
 blood build node_pirate.main -o dist/node-pirate --release
 install -m 755 dist/node-pirate ~/.local/bin/node-pirate
 ```
@@ -279,8 +283,10 @@ tests/
 ## Quality checks
 
 ```sh
+blood pkg fetch
 blood check
 blood test
+mkdir -p dist
 blood build node_pirate.main -o dist/node-pirate --release
 ```
 
